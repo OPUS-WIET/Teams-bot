@@ -1,0 +1,95 @@
+# Docker Compose for Teams AI Agent
+# 
+# Usage:
+#   docker compose up -d        # Start in background
+#   docker compose exec agent pi  # Run Pi agent
+#   docker compose logs -f      # View logs
+#   docker compose down          # Stop and remove
+
+services:
+  # Main Teams AI Agent container
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: teams-agent
+    hostname: teams-agent
+    # Run in privileged mode for network namespaces, device access
+    privileged: true
+    # Alternative to privileged: use specific capabilities
+    # cap_add:
+    #   - NET_ADMIN
+    #   - SYS_ADMIN
+    # ipc: host
+    # pid: host
+    
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - XDG_RUNTIME_DIR=/tmp/runtime-agent
+      # Pi agent API key (set in .env or here)
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - AGENT_ID=agent_docker_01
+      - TEAMS_NETNS=teams-ns
+      - TEAMS_IFACE=veth0-teams
+      - VIRTUAL_CAM_DEVICE=/dev/video10
+      - VIRTUAL_MIC_NAME=teams_virtual_mic
+    
+    volumes:
+      # X11 socket for screenshots (on host: xhost +local:)
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - /tmp/.mutter-X11:/tmp/.mutter-X11:rw
+      
+      # Audio socket (PipeWire/PulseAudio)
+      - /run/user/${UID:-1000}/pulse:/run/pulse:ro
+      # or for PipeWire:
+      # - /run/user/${UID:-1000}/pipewire-0:/run/pipewire-0:ro
+      
+      # Video devices for v4l2loopback
+      - /dev/video10:/dev/video10:rw
+      
+      # Project files (mount instead of COPY for development)
+      - ./tools:/app/tools:rw
+      - ./config:/app/config:ro
+      - ./logs:/app/logs:rw
+      - ./captures:/app/captures:rw
+      - ./.env:/app/.env:ro
+    
+    # Network mode for namespace isolation
+    network_mode: host
+    
+    # Restart policy
+    restart: unless-stopped
+    
+    # Health check
+    healthcheck:
+      test: ["CMD", "python", "-c", "import mss"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    
+    command: ["bash", "-c", "
+      echo 'Starting Xvfb...';
+      Xvfb :0 -screen 0 1920x1080x24 &
+      sleep 2;
+      mkdir -p /tmp/runtime-agent;
+      echo 'Container ready. Run: docker compose exec agent pi'
+      tail -f /dev/null
+    "]
+
+  # Optional: VNC viewer for debugging UI
+  vnc:
+    image: novnc/novnc:latest
+    container_name: teams-agent-vnc
+    ports:
+      - "6080:6080"
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+    depends_on:
+      - agent
+    profiles:
+      - debug
+
+networks: {}
