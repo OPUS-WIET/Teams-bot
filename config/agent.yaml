@@ -1,0 +1,17 @@
+agent:
+  id: agent_laptop_01
+  display_name: Teams Agent 01
+
+network:
+  namespace: teams-ns
+  interface: veth0-teams
+
+logging:
+  output: logs/audit.jsonl
+  level: info
+  rotation: daily
+  retention_days: 30
+
+capture:
+  output_dir: captures/
+  filter: "not arp and not icmp"

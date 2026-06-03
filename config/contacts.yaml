@@ -1,0 +1,20 @@
+contacts:
+  - name: Jan Kowalski
+    teams_display_name: Jan Kowalski
+    notes: test contact
+    allowed_actions:
+      - call
+      - message
+
+  - name: Anna Nowak
+    teams_display_name: Anna N.
+    notes: project lead
+    allowed_actions:
+      - message
+
+  - name: Bot Agent 02
+    teams_display_name: TeamsBot02
+    notes: peer agent on server-02
+    allowed_actions:
+      - call
+      - message
