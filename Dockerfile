@@ -26,6 +26,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1-mesa-dev \
     pulseaudio \
     dbus-x11 \
+    gcc \
+    g++ \
+    portaudio19-dev \
+    python3-dev \
+    linux-libc-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies

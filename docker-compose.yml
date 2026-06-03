@@ -23,8 +23,9 @@ services:
     # ipc: host
     # pid: host
     
+    # Use display :99 (Xvfb in container or host)
     environment:
-      - DISPLAY=${DISPLAY:-:0}
+      - DISPLAY=:99
       - XDG_RUNTIME_DIR=/tmp/runtime-agent
       # Pi agent API key (set in .env or here)
       - OPENAI_API_KEY=${OPENAI_API_KEY}
@@ -68,14 +69,7 @@ services:
       retries: 3
       start_period: 10s
     
-    command: ["bash", "-c", "
-      echo 'Starting Xvfb...';
-      Xvfb :0 -screen 0 1920x1080x24 &
-      sleep 2;
-      mkdir -p /tmp/runtime-agent;
-      echo 'Container ready. Run: docker compose exec agent pi'
-      tail -f /dev/null
-    "]
+    command: ["bash", "-c", "mkdir -p /tmp/runtime-agent && echo 'Container ready. Run: docker compose exec agent pi' && sleep infinity"]
 
   # Optional: VNC viewer for debugging UI
   vnc:
