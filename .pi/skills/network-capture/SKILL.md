@@ -1,88 +1,94 @@
 ---
 name: network-capture
-description: Starts, stops, and queries the tshark packet capture running on
-  the Teams network namespace interface (veth0-teams). Captures all Teams
-  network traffic to pcap and JSONL files. Start capture immediately after
-  launching the Teams browser. Works on any Linux distribution.
+description: "Starts, stops, and queries tshark packet capture on the Teams network namespace interface (veth0-teams). Captures all Teams traffic to pcap files. Standard workflow: setup namespace → start capture → launch browser."
 ---
 
 # Network Capture
 
-## Start capture (run immediately after browser launch)
+## Setup (one-time)
 
-    python tools/network_capture.py --start --session <session_id>
+Create the network namespace on the host:
 
-Starts tshark listening on `veth0-teams` (inside network namespace teams-ns).
-Writes to:
-- captures/<session_id>.pcap   – full packet capture
-- captures/<session_id>.jsonl  – decoded records (JSON lines)
+    sudo ./setup/setup_isolated_namespaces.sh create
 
-The tshark process runs in the background. Its PID is saved to
-captures/<session_id>.pid.
+This creates:
+- Namespace: `teams-ns`
+- Host interface: `veth0-host` (capture here)
+- Namespace interface: `veth0-teams` (browser runs here)
 
-## Stop capture
+## Start capture
 
-    python tools/network_capture.py --stop --session <session_id>
+Start tshark on the host interface:
 
-## Check capture status
+    sudo ./setup/setup_isolated_namespaces.sh capture
 
-    python tools/network_capture.py --status
+Or manually:
 
-Prints: running/stopped, PID, output file, packet count so far.
+    sudo tshark -i veth0-host -w captures/teams.pcap
 
-## Query recent traffic
+## Start container and browser
 
-    python tools/network_capture.py --tail 20 --session <session_id>
+    ./setup/setup_isolated_namespaces.sh start
+    docker exec -it teams-agent bash
+    source env.bash
+    netns tool browser --url https://teams.microsoft.com
 
-Prints last 20 decoded packets from the JSONL file.
+## Tool commands (inside container)
 
-## Tshark permissions
+Start capture (requires sudo):
 
-tshark requires packet capture privileges. The setup script handles this
-using the method appropriate for the detected distribution:
+    tool net --start --session <session_id>
 
-- Adds the current user to the `wireshark` group (Debian/Ubuntu/Arch):
-    sudo usermod -aG wireshark $USER
-    sudo chmod +x /usr/bin/dumpcap
+Stop capture:
 
-- Sets cap_net_raw capability directly if no wireshark group exists (Fedora/RHEL):
-    sudo setcap cap_net_raw,cap_net_admin+eip $(which tshark)
+    tool net --stop --session <session_id>
 
-The network_capture.py tool detects available privileges at runtime and
-falls back to running tshark via sudo if neither method is configured.
+Check status:
 
-## Network Namespace Setup
+    tool net --status
 
-Before first use, verify the namespace exists:
+Query recent packets:
 
-    ip netns list | grep teams-ns
+    tool net --tail 20 --session <session_id>
 
-If missing, run:
+## Architecture
 
-    bash setup/setup_network_namespace.sh
-
-The setup script uses standard iproute2 tools (ip, iptables) available on
-all Linux distributions. NAT rules use iptables which is present on all
-major distros (nftables-based distros like RHEL 9+ provide iptables-nft
-compatibility shim).
-
-## Launching Teams browser in the namespace
-
-    ip netns exec teams-ns google-chrome \
-      --app=https://teams.microsoft.com \
-      --ozone-platform=x11 \
-      --no-sandbox
-
-Use --app= flag for a clean PWA-like window without browser chrome.
-Substitute google-chrome with chromium, chromium-browser, or microsoft-edge
-depending on what is installed.
+```
+┌─────────────────────────────────────────────────────┐
+│ HOST                                                │
+│   veth0-host (10.0.1.1)  ◄── tshark capture here   │
+│         │                                          │
+│         │ (veth pair)                              │
+│         ▼                                          │
+│   teams-ns namespace                               │
+│         │                                          │
+│         ├── veth0-teams (10.0.1.2)                 │
+│         │                                          │
+│         └── Browser (Teams)                         │
+│                                                     │
+└─────────────────────────────────────────────────────┘
+```
 
 ## Capture filter
 
-Default filter: not arp and not icmp
-All TCP/UDP/QUIC traffic (Teams uses QUIC for calls, HTTPS for chat) is
-captured.
+Default filter: `not arp and not icmp`
+Captures: TCP/UDP/QUIC traffic (Teams uses QUIC for calls, HTTPS for chat).
+
+## Tshark permissions
+
+tshark requires packet capture privileges. Methods:
+
+- Add user to wireshark group:
+    sudo usermod -aG wireshark $USER
+
+- Or set capabilities:
+    sudo setcap cap_net_raw,cap_net_admin+eip $(which tshark)
+
+## View captured traffic
+
+    wireshark captures/teams.pcap
+    tshark -r captures/teams.pcap | less
 
 ## Audit Log
 
-    python tools/audit_logger.py --tool network-capture --params '{"action": "start", "session": "<id>", "interface": "veth0-teams"}'
+    tool audit --tool net --params '{"action": "start", "session": "<id>"}'

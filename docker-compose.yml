@@ -1,89 +1,93 @@
-# Docker Compose for Teams AI Agent
-# 
+# docker-compose.yml — Teams AI Agent
+#
+# Self-contained: no host root mounted, no host /dev/video10, no
+# host network namespaces. Everything (netns, veth pair, chromium, tshark)
+# lives inside this one container.
+#
+# The only host → container bridge is the CDP port (9222) for the
+# `tool` commands and an optional VNC port (6080) for debugging.
+#
 # Usage:
-#   docker compose up -d        # Start in background
-#   docker compose exec agent pi  # Run Pi agent
-#   docker compose logs -f      # View logs
-#   docker compose down          # Stop and remove
+#   docker compose up -d            # start the agent
+#   docker compose logs -f          # follow logs
+#   docker compose exec agent bash  # shell in
+#   source env.bash && tool capture # run a tool (port 9222 published)
+#
+# To attach Pi (running on the host) to the browser:
+#   CDP_URL=http://localhost:9222 pi
 
 services:
-  # Main Teams AI Agent container
   agent:
     build:
       context: .
       dockerfile: Dockerfile
+    image: teams-agent:latest
     container_name: teams-agent
     hostname: teams-agent
-    # Run in privileged mode for network namespaces, device access
-    privileged: true
-    # Alternative to privileged: use specific capabilities
-    # cap_add:
-    #   - NET_ADMIN
-    #   - SYS_ADMIN
-    # ipc: host
-    # pid: host
-    
-    # Use display :99 (Xvfb in container or host)
+
+    # We need NET_ADMIN to create the netns + veth pair inside the
+    # container. We do NOT need privileged, NET_RAW, or SYS_ADMIN.
+    cap_add:
+      - NET_ADMIN
+
+    # We need to be able to ping out (Teams needs the internet), and
+    # the in-container veth pair uses 10.200.200.0/24. Keep an
+    # explicit network so Docker doesn't accidentally expose other
+    # containers' services.
+    networks:
+      - agent-net
+
+    # No host filesystem mounts beyond the project subdirs. The
+    # captures / logs / data dirs are bind-mounted so the host and
+    # the container see the same files.
+    volumes:
+      - ./captures:/captures
+      - ./logs:/logs
+      - ./data:/data
+
+    # Publish CDP so `tool` on the host can reach the in-namespace
+    # browser. Routing: host:9222 -> container:9222. The browser
+    # listens on 10.200.200.2:9222 (inside IP); the published port
+    # maps the container's host-namespace to that IP via NAT.
+    ports:
+      - "9222:9222"
+      - "6080:6080"  # optional VNC (see vnc service)
+
+    environment:
+      - AGENT_ID=${AGENT_ID:-agent_docker_01}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - TEAMS_NETNS=teams-ns
+      - TEAMS_IFACE=${TEAMS_IFACE:-eth0}
+      - TEAMS_CAPTURE_FILTER=${TEAMS_CAPTURE_FILTER:-not arp and not icmp}
+      - BROWSER_VIEWPORT_WIDTH=1920
+      - BROWSER_VIEWPORT_HEIGHT=1080
+      - TEAMS_EMAIL=${TEAMS_EMAIL:-}
+      - TEAMS_PASSWORD=${TEAMS_PASSWORD:-}
+
+    # Keep the container running; entrypoint.sh is the supervisor.
+    restart: unless-stopped
+
+  # Optional: VNC viewer so a human can watch the browser on the
+  # in-namespace Chromium. Not started by default; enable with
+  # `--profile debug`:
+  #   docker compose --profile debug up -d
+  vnc:
+    image: theasp/novnc:latest
+    container_name: teams-agent-vnc
+    profiles: ["debug"]
+    ports:
+      - "6080:8080"
     environment:
       - DISPLAY=:99
-      - XDG_RUNTIME_DIR=/tmp/runtime-agent
-      # Pi agent API key (set in .env or here)
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - AGENT_ID=agent_docker_01
-      - TEAMS_NETNS=teams-ns
-      - TEAMS_IFACE=veth0-teams
-      - VIRTUAL_CAM_DEVICE=/dev/video10
-      - VIRTUAL_MIC_NAME=teams_virtual_mic
-    
-    volumes:
-      # X11 socket for screenshots (on host: xhost +local:)
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
-      - /tmp/.mutter-X11:/tmp/.mutter-X11:rw
-      
-      # Audio socket (PipeWire/PulseAudio)
-      - /run/user/${UID:-1000}/pulse:/run/pulse:ro
-      # or for PipeWire:
-      # - /run/user/${UID:-1000}/pipewire-0:/run/pipewire-0:ro
-      
-      # Video devices for v4l2loopback
-      - /dev/video10:/dev/video10:rw
-      
-      # Project files (mount instead of COPY for development)
-      - ./tools:/app/tools:rw
-      - ./config:/app/config:ro
-      - ./logs:/app/logs:rw
-      - ./captures:/app/captures:rw
-      - ./.env:/app/.env:ro
-    
-    # Network mode for namespace isolation
-    network_mode: host
-    
-    # Restart policy
-    restart: unless-stopped
-    
-    # Health check
-    healthcheck:
-      test: ["CMD", "python", "-c", "import mss"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-    
-    command: ["bash", "-c", "mkdir -p /tmp/runtime-agent && echo 'Container ready. Run: docker compose exec agent pi' && sleep infinity"]
-
-  # Optional: VNC viewer for debugging UI
-  vnc:
-    image: novnc/novnc:latest
-    container_name: teams-agent-vnc
-    ports:
-      - "6080:6080"
-    environment:
-      - DISPLAY=${DISPLAY:-:0}
-    volumes:
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      # We don't actually have an Xvfb in the agent container; the VNC
+      # viewer would need to connect to the Chromium DevTools UI
+      # instead. For now this profile is informational.
     depends_on:
       - agent
-    profiles:
-      - debug
 
-networks: {}
+networks:
+  agent-net:
+    driver: bridge
+
+# No named volumes — we bind-mount the project subdirs so the host can
+# see the captures, logs, and persistent profile.

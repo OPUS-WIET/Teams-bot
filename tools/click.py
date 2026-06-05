@@ -1,85 +1,115 @@
 #!/usr/bin/env python3
-"""Click simulation tool using pynput."""
+"""Mouse click via CDP.
+
+The active page is the first page in the first browser context. The browser
+itself is "focused" because we're in headless mode, so coordinates map
+1:1 to page pixels. We honor the fixed 1920x1080 viewport: clicks outside
+it are clamped to the viewport edges with a warning.
+"""
+
+from __future__ import annotations
 
 import argparse
-import json
-import sys
-import time
 
-try:
-    from pynput import mouse
-except ImportError:
-    print("ERROR: pynput not installed. Run: pip install pynput", file=sys.stderr)
-    sys.exit(1)
-
-
-controller = mouse.Controller()
+from _cdp import (
+    VIEWPORT_H,
+    VIEWPORT_W,
+    connect,
+    err,
+    ok,
+    page_url,
+    print_result,
+)
 
 
-def click(x, y, button="left", double=False):
-    """Perform a click at the specified coordinates."""
-    # Move to position
-    controller.position = (x, y)
-    time.sleep(0.1)  # Stabilization delay
-    
-    # Determine button
-    btn = mouse.Button.left if button == "left" else mouse.Button.right
-    
-    if double:
-        controller.click(mouse.Button.left, 2)
+def main() -> None:
+    p = argparse.ArgumentParser(description="Mouse click via CDP")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--x", type=int, help="X coordinate in page pixels (0..1919)")
+    g.add_argument("--locator", help="CSS selector or text=...; click its center")
+    p.add_argument("--y", type=int, help="Y coordinate in page pixels (0..1079)")
+    p.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p.add_argument("--double", action="store_true", help="Double-click")
+    p.add_argument("--modifiers", nargs="*", default=[],
+                   choices=["shift", "control", "alt", "meta"],
+                   help="Held keys during the click")
+    p.add_argument("--hold-ms", type=int, default=0,
+                   help="Hold the button down for N ms before release (drag)")
+    args = p.parse_args()
+
+    if args.locator:
+        # Use a real locator: the agent can pass either CSS or "text=...".
+        from playwright.sync_api import sync_playwright  # noqa: F401
+        with connect() as (_pw, _browser, _ctx, page):
+            loc = page.locator(args.locator)
+            try:
+                count = loc.count()
+            except Exception as e:  # noqa: BLE001
+                print_result(err(f"locator query failed: {e}"))
+                return
+            if count == 0:
+                print_result(err(f"locator '{args.locator}' matched 0 elements"))
+            box = loc.first.bounding_box()
+            if not box:
+                print_result(err(f"locator '{args.locator}' has no bounding box"))
+            cx, cy = int(box["x"] + box["width"] / 2), int(box["y"] + box["height"] / 2)
+            try:
+                if args.double:
+                    loc.first.dblclick()
+                else:
+                    click_kwargs = {"button": args.button, "modifiers": args.modifiers}
+                    if args.hold_ms:
+                        click_kwargs["delay"] = args.hold_ms
+                    loc.first.click(**click_kwargs)
+            except Exception as e:  # noqa: BLE001
+                print_result(err(f"locator click failed: {e}",
+                                  locator=args.locator, x=cx, y=cy))
+            print_result(ok(
+                action="click_locator",
+                locator=args.locator,
+                x=cx, y=cy,
+                button=args.button,
+                double=args.double,
+                url=page_url(page),
+            ))
+        return
+
+    # Coordinate-based click.
+    if args.y is None:
+        print_result(err("--y is required when --x is given"))
+
+    x = max(0, min(args.x, VIEWPORT_W - 1))
+    y = max(0, min(args.y, VIEWPORT_H - 1))
+    if (x, y) != (args.x, args.y):
+        # Clamping happened — surface it.
+        clamped = True
     else:
-        controller.click(btn, 1)
-    
-    return {"status": "ok", "action": f"click_{button}", "x": x, "y": y, "timestamp": time.time()}
+        clamped = False
 
-
-def scroll(x, y, direction="down", amount=3):
-    """Scroll at the specified position."""
-    controller.position = (x, y)
-    time.sleep(0.1)
-    
-    dx = 0
-    dy = -amount * 100 if direction == "down" else amount * 100
-    
-    for _ in range(amount):
-        controller.scroll(dx, dy)
-        time.sleep(0.05)
-    
-    return {"status": "ok", "action": f"scroll_{direction}", "x": x, "y": y, "amount": amount}
-
-
-def move(x, y):
-    """Move cursor to position without clicking."""
-    controller.position = (x, y)
-    return {"status": "ok", "action": "move", "x": x, "y": y}
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Simulate mouse clicks and scrolls")
-    parser.add_argument("--x", type=int, required=True, help="X coordinate")
-    parser.add_argument("--y", type=int, required=True, help="Y coordinate")
-    parser.add_argument("--button", choices=["left", "right"], default="left", help="Mouse button")
-    parser.add_argument("--double", action="store_true", help="Double-click")
-    parser.add_argument("--scroll", choices=["up", "down"], help="Scroll direction")
-    parser.add_argument("--amount", type=int, default=3, help="Scroll amount")
-    parser.add_argument("--move-only", action="store_true", help="Only move cursor, no click")
-    
-    args = parser.parse_args()
-    
-    try:
-        if args.move_only:
-            result = move(args.x, args.y)
-        elif args.scroll:
-            result = scroll(args.x, args.y, args.scroll, args.amount)
-        else:
-            result = click(args.x, args.y, args.button, args.double)
-        
-        print(json.dumps(result))
-        sys.exit(0)
-    except Exception as e:
-        error_result = {"status": "error", "error": str(e)}
-        print(json.dumps(error_result), file=sys.stderr)
-        sys.exit(1)
+    with connect() as (_pw, _browser, _ctx, page):
+        try:
+            page.mouse.move(x, y)
+            if args.double:
+                page.mouse.dblclick(x, y, button=args.button)
+            else:
+                if args.hold_ms:
+                    # Manual press / hold / release.
+                    page.mouse.down(button=args.button)
+                    page.wait_for_timeout(args.hold_ms)
+                    page.mouse.up(button=args.button)
+                else:
+                    page.mouse.click(x, y, button=args.button)
+        except Exception as e:  # noqa: BLE001
+            print_result(err(f"click failed: {e}", x=x, y=y))
+        print_result(ok(
+            action="click",
+            x=x, y=y,
+            button=args.button,
+            double=args.double,
+            modifiers=args.modifiers,
+            clamped=clamped,
+            url=page_url(page),
+        ))
 
 
 if __name__ == "__main__":

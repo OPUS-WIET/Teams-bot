@@ -1,175 +1,166 @@
 # Teams AI Agent
 
-An autonomous AI agent that controls Microsoft Teams' web UI on Linux via visual perception and mouse/keyboard simulation.
-
-## Architecture
+An autonomous AI agent that drives Microsoft Teams in a browser via the
+**Chrome DevTools Protocol** (CDP). The agent's "brain" is the
+[Pi coding agent](https://github.com/earendil-works/pi-coding-agent)
+running on the host; the browser lives in an isolated network namespace
+inside a single Docker container.
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                 DECISION LAYER                              │
-│                 Pi Agent (LLM)                              │
-│  Loads skills → calls Python tools → iterates on screenshot│
-└──────────────────────┬──────────────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────────────┐
-│                 TOOLS LAYER (Python)                       │
-│  capture │ parse_ui │ map_buttons │ click │ type_text      │
-│  network_capture │ contacts │ audit_logger                │
-└────────────────────────────────────────────────────────────┘
-                       │
-┌──────────────────────▼──────────────────────────────────────┐
-│            OS / INFRASTRUCTURE LAYER                        │
-│  X11/Xorg │ PulseAudio/PipeWire │ v4l2loopback             │
-│  Linux network namespace for Teams traffic isolation       │
-└────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  Pi (LLM brain, on the host)                                 │
+│    Sees screenshots, picks one tool per turn, reasons.       │
+└─────────────────────┬────────────────────────────────────────┘
+                      │ tool <cmd> [args]   (CDP via :9222)
+┌─────────────────────▼────────────────────────────────────────┐
+│  Docker container: teams-agent                               │
+│                                                              │
+│  ┌─ main netns ─────────────┐    ┌─ teams-ns netns ─────┐  │
+│  │  tools, tshark           │◄──►│  chromium (headless) │  │
+│  │  veth0-host (capture)    │ veth│  CDP :9222, fake A/V │  │
+│  └──────────────────────────┘    └──────────────────────┘  │
+│                                                              │
+│  entrypoint.sh supervises both                               │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-## Prerequisites
+## What's new vs the old version
 
-- Linux with X11/Xorg or Xwayland (Pure Wayland not supported)
-- Python 3.9+
-- Node.js 18+
-- Google Chrome or Microsoft Edge
+| Old | New |
+|---|---|
+| Host-side `install.sh` for many distros | Single Dockerfile, one base image |
+| Network namespace created on the **host** | Netns + veth pair created **inside the container** |
+| `v4l2loopback` + PulseAudio for fake A/V | Chromium's built-in `--use-fake-{ui,device}-for-media-stream` |
+| `pynput` (X11) for input | Playwright CDP `Input.dispatch*` |
+| `mss` + `Xlib` + `xdotool` for capture | Playwright `Page.screenshot` |
+| `tool browser` relaunched a Chromium each call | One long-running Chromium, tools `connect_over_cdp` |
+| Hardcoded `-o eth0` iptables | Generic MASQUERADE on the veth subnet |
+| Hardcoded credentials in `login_teams.py` | Read from `TEAMS_EMAIL` / `TEAMS_PASSWORD` |
+| Mounted host's `/` into the container | Only bind volumes for `data/`, `captures/`, `logs/` |
 
-## Quick Start
+## Quick start (Docker)
 
 ```bash
-# 1. Install dependencies
-chmod +x install.sh && sudo ./install.sh
+# 1. Build & start
+docker compose up -d
 
-# 2. Edit .env with your OPENAI_API_KEY
-nano .env
+# 2. Verify
+docker compose logs -f          # follow entrypoint.log / chromium.log
+docker compose exec agent /app/setup/setup_inside_container.sh status
 
-# 3. Setup network namespace (once per boot)
-sudo bash setup/setup_network_namespace.sh
-
-# 4. Setup virtual devices (once per boot)
-sudo bash setup/setup_virtual_devices.sh
-
-# 5. Launch Teams in network namespace
-ip netns exec teams-ns google-chrome \
-  --app=https://teams.microsoft.com \
-  --ozone-platform=x11
-
-# 6. Start network capture
-python tools/network_capture.py --start --session my_session
-
-# 7. Start Pi agent
-pi
+# 3. From the host, point your shell at the container's browser
+export CDP_URL=http://localhost:9222
+source env.bash
+tool browser --check
+tool capture -o captures/first.png
 ```
 
-## Project Structure
+## Quick start (dev mode, no Docker)
+
+```bash
+# 1. Install Python deps
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+
+# 2. Start Chromium with CDP (any Chromium 120+ works)
+chromium --headless=new --no-sandbox \
+  --remote-debugging-port=9222 \
+  --remote-debugging-address=127.0.0.1 \
+  --user-data-dir=$PWD/data/chromium-profile \
+  --use-fake-ui-for-media-stream \
+  --use-fake-device-for-media-stream \
+  --window-size=1920,1080 \
+  about:blank &
+
+# 3. Point the tools at it and run
+export CDP_URL=http://localhost:9222
+source env.bash
+tool browser --check
+tool browser --url https://teams.live.com/v2/
+tool capture -o captures/landing.png
+```
+
+## The `tool` CLI
+
+All commands are stateless and live in `tools/`. They talk to the
+running browser via CDP.
+
+| Command | Purpose |
+|---|---|
+| `tool browser` | Connect / navigate / list pages (no relaunch) |
+| `tool capture` | Screenshot the active page (1920×1080) |
+| `tool click` | Mouse click by coordinates OR CSS / text locator |
+| `tool type` | Type text, send keys, or shortcuts |
+| `tool scroll` | Scroll by wheel events or scroll-into-view |
+| `tool map` | Find UI elements by fuzzy label or DOM scan |
+| `tool net` | Start / stop / status tshark capture on the veth |
+| `tool contacts` | List / find / validate the contacts allowlist |
+| `tool login` | Drive the Teams login flow (env-based creds) |
+| `tool stream` | Generate fake audio (tone / TTS) and video files |
+| `tool audit` | Write to / read from the JSONL audit log |
+
+Standard viewport: **1920×1080** — fixed by the browser launch flags.
+
+## The brain (Pi agent)
+
+Pi is the LLM. For each user task it loads the relevant
+`.pi/skills/*/SKILL.md` and follows the 4-step loop:
+
+1. **Observe** — `tool capture` → read the screenshot.
+2. **Reason** — in Pi's own context (no tool call), decide the next action.
+3. **Act** — exactly **one** `tool <cmd>` call.
+4. **Observe** — `tool capture` again, compare, reason.
+
+See `AGENTS.md` and the skill files for the full protocol. The agent
+never executes a script; it reasons turn by turn.
+
+## Layout
 
 ```
-├── install.sh              # Auto-generated distro-agnostic installer
-├── AGENTS.md               # Pi project context
-├── .pi/skills/             # Skill definitions for Pi
-│   ├── teams-agent-loop/   # Main agent loop
-│   ├── screen-capture/     # Screenshot tool
-│   ├── ui-parser/          # UI element detection
-│   ├── button-mapper/      # Label to coordinate mapping
-│   ├── clicker/            # Mouse simulation
-│   ├── keyboard-input/     # Keyboard simulation
-│   ├── network-capture/    # tshark traffic capture
-│   ├── av-virtual-devices/ # Virtual camera/mic
-│   ├── contacts/           # Contact list management
-│   ├── audit-logger/       # Structured logging
-│   └── error-recovery/     # Recovery from errors
-├── tools/                  # Python tools
-│   ├── capture.py          # Screen capture (mss)
-│   ├── parse_ui.py         # UI parsing (CV2/GPT-4o)
-│   ├── map_buttons.py      # Fuzzy label matching
-│   ├── click.py            # Mouse clicks (pynput)
-│   ├── type_text.py        # Keyboard input (pynput)
-│   ├── scroll.py           # Scrolling
-│   ├── network_capture.py  # tshark wrapper
-│   ├── contacts.py         # Contact validation
-│   ├── audit_logger.py     # JSONL structured logs
-│   └── stream.py           # AV streaming
-├── config/
-│   ├── agent.yaml          # Agent configuration
-│   └── contacts.yaml       # Approved contacts
+Teams-bot/
+├── Dockerfile                  Single self-contained image
+├── docker-compose.yml          One service, NET_ADMIN only
+├── entrypoint.sh               Netns + veth + chromium + tshark supervisor
+├── env.bash                    Source first; defines the tool dispatcher
+├── requirements.txt            Playwright + structlog + edge-tts + …
+├── .dockerignore
+├── .env.example                Copy to .env; never commit
+│
+├── tools/                      Stateless Python tools (one per command)
+│   ├── _cdp.py                 Shared CDP connection helper
+│   ├── browser.py  capture.py  click.py  type_text.py  scroll.py
+│   ├── map_buttons.py  network_capture.py  stream.py
+│   ├── login_teams.py  contacts.py  audit_logger.py
+│
 ├── setup/
-│   ├── setup_network_namespace.sh
-│   ├── setup_virtual_devices.sh
-│   └── ...
-├── logs/                   # Audit logs
-└── captures/              # Network captures
+│   └── setup_inside_container.sh   status / teardown / recreate / ping
+│
+├── config/
+│   ├── agent.yaml              Agent metadata
+│   └── contacts.yaml           Allowlist (Pi checks before any action)
+│
+├── .pi/skills/                 Pi's skill files (protocol documents)
+│
+├── captures/                   Screenshots (bind-mount in Docker)
+├── logs/                       Audit log + entrypoint/chromium/tshark logs
+└── data/                       Browser profile + generated media
 ```
-
-## Tools
-
-| Tool | Purpose |
-|------|---------|
-| `capture.py` | Take screenshots (mss, X11/Xwayland) |
-| `parse_ui.py` | Detect UI elements (OmniParser or GPT-4o) |
-| `map_buttons.py` | Map labels to coordinates (rapidfuzz) |
-| `click.py` | Simulate clicks (pynput, X11) |
-| `type_text.py` | Type text and shortcuts |
-| `network_capture.py` | tshark on veth0-teams |
-| `contacts.py` | Validate against contacts.yaml |
-| `audit_logger.py` | JSONL audit trail (structlog) |
-
-## Supported Distributions
-
-| Family | Package Manager | Tested Distros |
-|--------|-----------------|----------------|
-| Debian/Ubuntu | apt | Ubuntu, Debian, Mint, Pop!_OS |
-| Fedora/RHEL | dnf | Fedora, RHEL, Rocky |
-| Arch | pacman | Arch, Manjaro |
-| openSUSE | zypper | Leap, Tumbleweed |
-
-## First-Run Checklist
-
-| Step | Command | Frequency |
-|------|---------|-----------|
-| 1 | `sudo ./install.sh` | Once |
-| 2 | `sudo bash setup/setup_network_namespace.sh` | Every boot |
-| 3 | `sudo bash setup/setup_virtual_devices.sh` | Every boot |
-| 4 | Launch Teams browser in netns | Every session |
-| 5 | `python tools/network_capture.py --start` | Every session |
-| 6 | `pi` | Every session |
-
-## Skills
-
-Load these in Pi as needed:
-
-- `/skill:teams-agent-loop` - Main loop for Teams tasks
-- `/skill:screen-capture` - Screenshots
-- `/skill:ui-parser` - UI element detection
-- `/skill:button-mapper` - Coordinate mapping
-- `/skill:clicker` - Mouse clicks
-- `/skill:keyboard-input` - Keyboard simulation
-- `/skill:network-capture` - Traffic capture
-- `/skill:av-virtual-devices` - Virtual camera/mic
-- `/skill:contacts` - Contact validation
-- `/skill:audit-logger` - Logging
-- `/skill:error-recovery` - Error handling
 
 ## Configuration
 
-### `config/contacts.yaml`
+`env.bash` (sourced first) sets sensible defaults from the project root.
+Override anything via the env vars it exports (see `tool --help`).
 
-Only contacts listed here can be called or messaged:
+For Docker, `docker-compose.yml` publishes CDP on `localhost:9222` so
+host-side tools can drive the in-container browser. The host does **not**
+need sudo, v4l2loopback, PulseAudio, or any X11 server.
 
-```yaml
-contacts:
-  - name: Jan Kowalski
-    teams_display_name: Jan Kowalski
-    allowed_actions: [call, message]
-```
+## Audit log
 
-### `config/agent.yaml`
-
-Agent settings including network namespace and logging config.
-
-### `.env`
-
-```
-DISPLAY=:0
-OPENAI_API_KEY=sk-...
-AGENT_ID=agent_laptop_01
-```
+Every `tool` call appends a JSON line to `logs/audit.jsonl` via
+`structlog`. The tool layer does this automatically when invoked from Pi
+through the standard loop; for ad-hoc runs you can call
+`tool audit --event task_start --detail "..."` explicitly.
 
 ## License
 

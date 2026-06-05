@@ -1,0 +1,64 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+venv/
+.venv/
+venv-*/
+*.venv
+
+# --- Environment / secrets (NEVER commit) ---
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# --- Runtime data (generated, not source) ---
+# Browser profile — contains login cookies, history, IndexedDB. SENSITIVE.
+data/chromium-profile/
+data/chromium-profile-*/
+# Generated fake media
+data/fake-audio.wav
+data/*.wav
+data/*.y4m
+data/*.mp3
+
+# --- Captures and logs ---
+# Screenshots may contain user-visible private data
+captures/*.png
+captures/*.jpg
+# Pcap files may contain session tokens, IP addresses, etc.
+captures/*.pcap
+captures/*.pcapng
+captures/*.pid
+# Audit log may contain details of user actions
+logs/*.jsonl
+logs/*.log
+logs/chromium/
+logs/tshark/
+logs/last_pcap
+# Tmp dirs created by entrypoint
+logs/forwarder.log
+logs/entrypoint.log
+
+# --- IDE / OS ---
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- Docker artefacts we don't track ---
+docker-compose.override.yml
+
+# --- Misc ---
+*.bak
+*.orig
+*.tmp

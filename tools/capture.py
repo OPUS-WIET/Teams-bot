@@ -1,102 +1,94 @@
 #!/usr/bin/env python3
-"""Screen capture tool for Teams AI Agent."""
+"""Capture the active page as a PNG.
+
+Uses CDP via Playwright (Page.screenshot). No X11, no xdotool, no mss.
+The active page is the first page in the first browser context.
+
+Output: a PNG file. The path is printed on stdout. If --base64 is given,
+the base64 string of the PNG is printed instead (useful for the Pi agent
+to feed the image back into its context).
+"""
+
+from __future__ import annotations
 
 import argparse
-import sys
+import base64
 import os
+import sys
+import time
+from pathlib import Path
 
-try:
-    import mss
-except ImportError:
-    print("ERROR: mss not installed. Run: pip install mss", file=sys.stderr)
-    sys.exit(1)
+from _cdp import (
+    CAPTURES_DIR,
+    VIEWPORT_H,
+    VIEWPORT_W,
+    connect,
+    err,
+    ok,
+    page_url,
+    print_result,
+)
 
 
-def capture_fullscreen(output_path="/tmp/teams_screen.png", display=":0"):
-    """Capture the full screen."""
-    os.environ["DISPLAY"] = display
-    with mss.mss() as sct:
-        monitor = sct.monitors[0]  # Full screen
-        sct.shot(output=output_path)
-    return output_path
+def _timestamp() -> str:
+    return time.strftime("%Y%m%d_%H%M%S")
 
 
-def capture_window(output_path="/tmp/teams_screen.png", window_name=None):
-    """Capture a specific window by name."""
+def _default_path(prefix: str = "capture") -> Path:
+    CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+    return CAPTURES_DIR / f"{prefix}_{_timestamp()}.png"
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Capture a screenshot via CDP (1920x1080)")
+    p.add_argument("-o", "--output", help="Output PNG path")
+    p.add_argument("--base64", action="store_true",
+                   help="Print base64-encoded PNG to stdout (for vision models)")
+    p.add_argument("--full-page", action="store_true",
+                   help="Capture the full scrollable page, not just the viewport")
+    p.add_argument("--prefix", default="capture", help="Filename prefix (default: capture)")
+    p.add_argument("--clip", help="Clip rectangle x,y,w,h (e.g. 0,0,800,600)")
+    p.add_argument("--teams", "-t", action="store_true",
+                   help="(alias) capture the active page — same as default")
+    p.add_argument("--viewport", action="store_true",
+                   help="Print the configured viewport and exit")
+    args = p.parse_args()
+
+    if args.viewport:
+        print_result(ok(viewport=[VIEWPORT_W, VIEWPORT_H]))
+        return
+
+    out_path: Path | None = Path(args.output) if args.output else _default_path(args.prefix)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    kwargs: dict = {"path": str(out_path), "type": "png"}
+    if args.full_page:
+        kwargs["full_page"] = True
+    else:
+        kwargs["full_page"] = False
+    if args.clip:
+        x, y, w, h = (int(v) for v in args.clip.split(","))
+        kwargs["clip"] = {"x": x, "y": y, "width": w, "height": h}
+
     try:
-        import subprocess
-        result = subprocess.run(
-            ["xdotool", "search", "--name", window_name or "Microsoft Teams"],
-            capture_output=True, text=True
-        )
-        if result.stdout.strip():
-            wid = result.stdout.strip().split()[0]
-            subprocess.run(["xdotool", "windowfocus", wid], check=True)
-            with mss.mss() as sct:
-                sct.shot(output=output_path)
-            return output_path
-    except Exception:
-        pass
-    
-    # Fallback to full screen
-    return capture_fullscreen(output_path)
+        with connect() as (_pw, _browser, _ctx, page):
+            page.screenshot(**kwargs)
+            url = page_url(page)
+    except Exception as e:  # noqa: BLE001
+        print_result(err(f"screenshot failed: {e}"))
+        return
 
-
-def capture_region(output_path="/tmp/teams_screen.png", region=None, display=":0"):
-    """Capture a specific region (left, top, width, height)."""
-    if region is None:
-        return capture_fullscreen(output_path, display)
-    
-    os.environ["DISPLAY"] = display
-    left, top, width, height = region
-    
-    with mss.mss() as sct:
-        monitor = {"left": left, "top": top, "width": width, "height": height}
-        sct.shot(mon=monitor, output=output_path)
-    
-    return output_path
-
-
-def capture_base64(output_path="/tmp/teams_screen.png", display=":0"):
-    """Capture and return base64-encoded image."""
-    path = capture_fullscreen(output_path, display)
-    with open(path, "rb") as f:
-        import base64
-        return base64.b64encode(f.read()).decode()
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Capture screenshots of the Teams UI")
-    parser.add_argument("--output", "-o", default="/tmp/teams_screen.png", help="Output file path")
-    parser.add_argument("--base64", action="store_true", help="Print base64-encoded image to stdout")
-    parser.add_argument("--region", help="Region as x,y,width,height (e.g., 0,0,1920,1080)")
-    parser.add_argument("--window", help="Window name to capture (e.g., chrome, msedge)")
-    parser.add_argument("--display", default=os.environ.get("DISPLAY", ":0"), help="X display (default: :0)")
-    
-    args = parser.parse_args()
-    
-    region = None
-    if args.region:
-        parts = args.region.split(",")
-        region = [int(p.strip()) for p in parts]
-    
-    try:
-        if args.window:
-            path = capture_window(args.output, args.window)
-        elif region:
-            path = capture_region(args.output, region, args.display)
-        else:
-            path = capture_fullscreen(args.output, args.display)
-        
-        if args.base64:
-            print(capture_base64(path, args.display))
-        else:
-            print(path)
-        
+    if args.base64:
+        sys.stdout.write(base64.b64encode(out_path.read_bytes()).decode())
+        sys.stdout.write("\n")
         sys.exit(0)
-    except Exception as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        sys.exit(1)
+
+    print_result(ok(
+        action="capture",
+        path=str(out_path),
+        url=url,
+        viewport=[VIEWPORT_W, VIEWPORT_H],
+    ))
 
 
 if __name__ == "__main__":

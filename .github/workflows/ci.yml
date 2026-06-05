@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: '3.11'
+  viewport_width: 1920
+  viewport_height: 1080
+
+jobs:
+  lint:
+    name: Lint and Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install black flake8 mypy
+
+      - name: Run black
+        run: black --check tools/ config/ setup/
+
+      - name: Run flake8
+        run: flake8 tools/ --max-line-length=100 --ignore=E501,W503
+
+      - name: Run mypy
+        run: mypy tools/ --ignore-missing-imports || true
+
+  test-tools:
+    name: Test Tools (1920x1080 viewport)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio
+
+      - name: Set up Xvfb for headless testing
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xdotool
+
+      - name: Test viewport configuration
+        run: |
+          source env.bash
+          tool capture --viewport
+          grep -q "1920x1080" <(tool capture --viewport)
+
+      - name: Test contacts tool
+        run: |
+          source env.bash
+          tool contacts --list
+
+      - name: Test audit logger
+        run: |
+          source env.bash
+          tool audit --event test_event --detail "CI test"
+          tool audit --tail 1
+
+      - name: Test network capture status
+        run: |
+          source env.bash
+          tool net --status
+
+      - name: Test browser tool imports
+        run: |
+          source env.bash
+          python -c "from tools.browser import TEAMS_VIEWPORT; assert TEAMS_VIEWPORT == {'width': 1920, 'height': 1080}"
+
+      - name: Test capture tool viewport constant
+        run: |
+          source env.bash
+          python -c "from tools.capture import TEAMS_VIEWPORT; assert TEAMS_VIEWPORT == {'width': 1920, 'height': 1080}"
+
+  docker-build:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          load: true
+          tags: teams-agent:test
+          build-args: |
+            BROWSER_VIEWPORT_WIDTH=${{ env.viewport_width }}
+            BROWSER_VIEWPORT_HEIGHT=${{ env.viewport_height }}
+
+      - name: Test container startup
+        run: |
+          docker run --rm teams-agent:test \
+            bash -c "python -c 'from tools.capture import TEAMS_VIEWPORT; print(TEAMS_VIEWPORT)'"
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install safety
+        run: pip install safety
+
+      - name: Run safety check
+        run: safety check --full-report || true
+
+      - name: Install pip-audit
+        run: pip install pip-audit
+
+      - name: Run pip-audit
+        run: pip-audit -r requirements.txt || true

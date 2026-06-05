@@ -1,0 +1,44 @@
+# Build artefacts
+.git
+.github
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+
+# Python
+venv/
+.venv/
+*.venv
+
+# Local dev state
+.env
+.env.local
+data/
+captures/
+logs/
+*.pcap
+*.png
+!docs/**/*.png
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+
+# Docs (not needed in image)
+*.md
+!requirements.txt
+docs/
+README.md
+DOCKER.md
+AGENTS.md
+"Architecture Reference".md
+
+# Node — we don't ship Node-side code
+node_modules/

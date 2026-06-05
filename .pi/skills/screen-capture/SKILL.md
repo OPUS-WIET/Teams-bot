@@ -1,61 +1,56 @@
 ---
 name: screen-capture
-description: Captures the current screen state or a specific window/region.
-  Returns a PNG file path or base64-encoded image. Must be run before every
-  UI analysis step. Works on any Linux distribution with X11 or Xwayland.
+description: "Captures the current screen state. Captures the Teams browser window at standard 1920x1080 viewport. Returns PNG file path or base64. Must run before every UI analysis step. Works on Linux with X11."
 ---
 
 # Screen Capture
 
+## Coordinate System
+
+Standard viewport: 1920x1080 (fixed by browser tool)
+Capture region: (0, 0) to (1920, 1080)
+
 ## Basic Usage
 
-Full screen capture (saves to /tmp/teams_screen.png):
+Capture Teams browser window (1920x1080):
 
-    python tools/capture.py
+    tool capture --teams -o /tmp/teams_screen.png
 
-With base64 output to stdout (for passing to vision models):
+Full screen capture:
 
-    python tools/capture.py --base64
+    tool capture -o /tmp/screen.png
 
-Capture a region (left, top, width, height in pixels):
+With base64 output to stdout (for vision models):
 
-    python tools/capture.py --region x,y,width,height
+    tool capture --teams --base64
 
-Capture only the Teams browser window:
+Capture a specific region:
 
-    python tools/capture.py --window chrome
+    tool capture --region 0,0,1920,1080 -o /tmp/screen.png
 
-or:
+Show current viewport settings:
 
-    python tools/capture.py --window msedge
+    tool capture --viewport
 
 ## Prerequisites
 
 The DISPLAY variable must be set:
 
-    echo $DISPLAY        # expected: :0
-    export DISPLAY=:0    # set if empty
+    echo $DISPLAY        # expected: :99 (Xvfb)
+    export DISPLAY=:99   # set if empty
 
-Because Chrome runs inside network namespace teams-ns, its X11 window is
-still accessible on :0 (X11 sockets are Unix domain sockets, unaffected
-by the network namespace).
+Because browser runs inside network namespace teams-ns but X11 sockets are
+Unix domain sockets, they are unaffected by the network namespace.
 
 ## Display server compatibility
 
 - X11 (Xorg): fully supported via mss, works on all distros
-- Wayland with Xwayland: launch Chrome with --ozone-platform=x11 and set
-  DISPLAY=:0 to use the Xwayland compatibility layer
-- Pure Wayland (no Xwayland): not supported; install xwayland package or
-  switch session to X11
+- Wayland with Xwayland: set DISPLAY=:0 and use Xwayland compatibility layer
+- Pure Wayland: not supported. Install xwayland or switch to X11 session.
 
-To check which display server is running:
+To check display server:
 
     echo $XDG_SESSION_TYPE    # outputs "x11" or "wayland"
-
-If wayland, force X11 mode for the browser:
-
-    export GDK_BACKEND=x11
-    export DISPLAY=:0
 
 ## Output Format
 
@@ -63,6 +58,12 @@ If wayland, force X11 mode for the browser:
 - Base64: raw base64 string (PNG), no data URI prefix
 - On error: message on stderr, non-zero exit code
 
+## Notes
+
+- Use --teams flag to capture Teams browser at 1920x1080
+- The browser tool enforces 1920x1080 window size automatically
+- Always capture fresh screenshot; never reuse stale captures
+
 ## Audit Log
 
-    python tools/audit_logger.py --tool screen-capture --params '{"output": "/tmp/teams_screen.png"}'
+    tool audit --tool capture --params '{"output": "/tmp/teams_screen.png", "teams": true}'

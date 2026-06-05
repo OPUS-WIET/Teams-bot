@@ -65,7 +65,7 @@ def log_tool_call(tool, params=None, status="ok", error=None, duration_ms=None, 
     if task:
         entry["task"] = task
     
-    logger.info("tool_call", **entry)
+    logger.info(**entry)
 
 
 def log_event(event, detail=None, **extra):
@@ -83,7 +83,7 @@ def log_event(event, detail=None, **extra):
     
     entry.update(extra)
     
-    logger.info(event, **entry)
+    logger.info(**entry)
 
 
 def read_tail(n=20):

@@ -1,21 +1,40 @@
 ---
 name: teams-agent-loop
-description: Main agent loop for controlling MS Teams web UI. Executes any task
-  (call, message, join meeting, receive call) through an iterative
-  perceive→decide→act→observe cycle. Load this skill for all Teams tasks.
+description: "Main agent loop for controlling MS Teams web UI. Executes any task (call, message, join meeting) through an iterative perceive-decide-act-observe cycle. Load this skill for all Teams tasks. Uses 1920x1080 viewport."
 ---
 
 # Teams Agent Loop
 
 ## Pre-flight Checks
 
-Before starting the task loop, run the following in order:
+Before starting the task loop, run in order:
 
-1. Verify Teams browser is running in the network namespace.
-2. Start network capture for this session.
-3. Load the approved contacts list.
+1. Verify network namespace exists:
+   ```
+   ip netns list | grep teams-ns
+   ```
 
-Use: /skill:network-capture, /skill:contacts
+2. Start network capture (on host):
+   ```
+   sudo ./setup/setup_isolated_namespaces.sh capture
+   ```
+
+3. Launch Teams browser:
+   ```
+   netns tool browser --url https://teams.microsoft.com
+   ```
+
+4. Load approved contacts:
+   ```
+   tool contacts --list
+   ```
+
+## Standard Viewport
+
+**1920x1080** - All coordinates are relative to this fixed viewport.
+- Browser tool enforces this automatically
+- Center of viewport: (960, 540)
+- Always verify with `tool capture --viewport`
 
 ## Iteration Structure
 
@@ -23,34 +42,33 @@ Each iteration follows four steps. Do not skip any step.
 
 ### Step 1 – Perceive (mandatory at start of every iteration)
 
-Run in sequence:
-- screen-capture tool → get current screenshot
-- ui-parser tool → get JSON list of UI elements
-- button-mapper tool → get {label: [x,y]} coordinate map
+    tool capture --teams -o /tmp/screen.png
+    tool parse -i /tmp/screen.png
+    tool map -e '/tmp/elements.json'  # Build coordinate map
 
-Log this step using: /skill:audit-logger (event: "perceive")
+Log: `tool audit --event perceive --detail "iteration N"`
 
 ### Step 2 – Decide
 
-Analyze the screenshot visually and the element list.
-Determine: Where am I in Teams? What is visible? What is the next action toward the goal?
+Analyze the screenshot and element list.
+Determine: Where am I? What is visible? What is the next action?
 
 Possible decisions:
-- Click a UI element → use /skill:clicker
-- Type text → use /skill:keyboard-input
-- Scroll the view → use /skill:clicker (scroll mode)
+- Click a UI element → `tool click --x <cx> --y <cy>`
+- Type text → `tool type --text "..."`
+- Scroll the view → `tool scroll --x 960 --y 540 --direction down`
 - Wait for loading → sleep 2–5s, return to Step 1
 - Task complete → stop loop
 - Unexpected state → use /skill:error-recovery
 
 ### Step 3 – Act
 
-Execute the decided action. Log it: /skill:audit-logger (event: "act")
-Use coordinates from button-mapper output only. Never guess coordinates.
+Execute the decided action using coordinates from button-mapper only.
+Never guess coordinates.
 
 ### Step 4 – Observe
 
-Wait the appropriate delay after the action:
+Wait after the action:
 - Button click: 1 second
 - New view opening: 2 seconds
 - Call connecting: 3 seconds
@@ -68,12 +86,72 @@ Stop the loop when any of the following is true:
 
 ## Common Task Patterns
 
-**Send a message**: Search → select contact → click message field → type → Enter
+### Send a message
+```
+tool contacts --validate "Jan Kowalski" --action message
+tool capture --teams -o /tmp/screen.png
+tool parse -i /tmp/screen.png
+tool map -e '/tmp/elements.json' --find "new message"
+tool click --x <cx> --y <cy>
+tool type --text "Hello!"
+tool type --key enter
+```
 
-**Make a voice call**: Search contact → open profile → click phone/call icon
+### Make a voice call
+```
+tool contacts --validate "Jan Kowalski" --action call
+tool capture --teams -o /tmp/screen.png
+tool parse -i /tmp/screen.png
+tool map -e '/tmp/elements.json' --find "call"
+tool click --x <cx> --y <cy>
+```
 
-**Receive incoming call**: Detect green accept button on incoming call banner → click
+### Join a meeting
+```
+tool capture --teams -o /tmp/screen.png
+tool parse -i /tmp/screen.png
+tool map -e '/tmp/elements.json' --find "calendar"
+tool click --x <cx> --y <cy>
+# Find meeting and click Join
+tool map -e '/tmp/elements.json' --find "join"
+tool click --x <cx> --y <cy>
+```
 
-**Join a meeting**: Open Calendar tab → find meeting → click Join
+### Mute/unmute microphone
+```
+tool type --shortcut "ctrl+shift+m"
+```
 
-**Mute/unmute microphone**: Ctrl+Shift+M shortcut (works in active call)
+## Workflow Diagram
+
+```
+┌─────────────────┐
+│ 1. Capture      │ tool capture --teams
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ 2. Parse UI     │ tool parse -i /tmp/screen.png
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ 3. Map buttons  │ tool map -e '/tmp/elements.json'
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ 4. Decide       │ Analyze → Plan next action
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ 5. Act          │ tool click / tool type
+└────────┬────────┘
+         ▼
+┌─────────────────┐
+│ 6. Observe      │ Wait, then return to 1
+└─────────────────┘
+```
+
+## Audit Log
+
+    tool audit --event task_start --detail "Send message to Jan Kowalski"
+    # ... iteration loop ...
+    tool audit --event task_end --detail "completed" --iterations 7

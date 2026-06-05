@@ -1,33 +1,31 @@
 ---
 name: contacts
-description: Loads and queries the approved contact list from config/contacts.yaml.
-  The agent may ONLY initiate calls or messages to contacts on this list.
-  Use before any outgoing communication action.
+description: "Loads and queries the approved contact list from config/contacts.yaml. The agent may ONLY initiate calls or messages to contacts on this list. Use before any outgoing communication action."
 ---
 
 # Contacts
 
 ## List all approved contacts
 
-    python tools/contacts.py --list
+    tool contacts --list
 
 Prints the contacts table:
 
-    name              teams_display_name      notes
-    ─────────────────────────────────────────────────────
-    Jan Kowalski      Jan Kowalski            test contact
-    Anna Nowak        Anna N.                 project lead
-    Bot Agent 02      TeamsBot02              peer agent
+```
+Name                 Teams Display Name        Allowed Actions     
+----------------------------------------------------------------------
+Jan Kowalski         Jan Kowalski              call, message       
+Anna Nowak           Anna N.                   message             
+```
 
 ## Find a contact by name (fuzzy search)
 
-    python tools/contacts.py --find "Jan Kow"
+    tool contacts --find "Jan Kow"
 
 Returns:
     {
       "name": "Jan Kowalski",
       "teams_display_name": "Jan Kowalski",
-      "notes": "test contact",
       "allowed_actions": ["call", "message"]
     }
 
@@ -35,9 +33,9 @@ If no match found, returns null. Do NOT proceed with the action.
 
 ## Validate before calling or messaging
 
-    python tools/contacts.py --validate "Jan Kowalski" --action call
+    tool contacts --validate "Jan Kowalski" --action call
 
-Returns { "allowed": true } or { "allowed": false, "reason": "not in contact list" }.
+Returns { "allowed": true } or { "allowed": false, "reason": "..." }.
 
 Always run this check before initiating any outgoing call or message.
 
@@ -57,13 +55,18 @@ Always run this check before initiating any outgoing call or message.
         allowed_actions:
           - message
 
-      - name: Bot Agent 02
-        teams_display_name: TeamsBot02
-        notes: peer agent on server-02
-        allowed_actions:
-          - call
-          - message
+## Safety Rules
+
+- NEVER initiate calls to contacts not in this list
+- NEVER send messages to contacts not in this list
+- ALWAYS validate contact and action before proceeding
+
+## Workflow
+
+    tool contacts --validate "Jan Kowalski" --action call
+    # If allowed: proceed with call automation
+    # If not allowed: report error and stop
 
 ## Audit Log
 
-    python tools/audit_logger.py --tool contacts --params '{"action": "validate", "contact": "Jan Kowalski", "result": "allowed"}'
+    tool audit --tool contacts --params '{"action": "validate", "contact": "Jan Kowalski", "result": "allowed"}'

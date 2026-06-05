@@ -1,13 +1,18 @@
-mss>=9.0.0
-Pillow>=10.0.0
-pynput>=1.7.6
-opencv-python>=4.9.0
-numpy>=1.26.0
-rapidfuzz>=3.0.0
-openai>=1.40.0
-structlog>=24.0.0
-pydantic>=2.0.0
-python-dotenv>=1.0.0
-pyaudio>=0.2.14
-edge-tts>=6.1.0
+# Core browser automation — the only runtime GUI dependency.
+playwright>=1.49.0
+
+# Tool layer support.
 pyyaml>=6.0
+structlog>=24.0.0
+python-dotenv>=1.0.0
+edge-tts>=6.1.0
+
+# Chromium ships its own image decoder / image processing; we don't
+# need Pillow or opencv on the host. Drop these if you want a slimmer
+# image (kept here for backwards-compat with capture.py helpers that
+# used to exist):
+Pillow>=10.0.0
+
+# pynput is no longer used (we drive the browser via CDP), but the
+# transition period may still want it for legacy code paths.
+# pynput>=1.7.6

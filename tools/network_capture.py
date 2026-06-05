@@ -1,262 +1,395 @@
 #!/usr/bin/env python3
-"""Network capture tool for Teams traffic analysis."""
+"""Network capture on the host-side veth (no sudo, no host netns).
+
+The entrypoint inside the container already created `veth0-host` and
+attached the other end to `teams-ns` where the browser runs. We just run
+tshark against `veth0-host` and dump to a pcap file.
+
+In dev mode (no Docker), TEAMS_IFACE is whatever the user sets — typically
+the main interface like `wlan0` — and tshark needs capture privileges.
+The tool tries to detect this and surface a clear error.
+"""
+
+from __future__ import annotations
 
 import argparse
 import json
 import os
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
-import signal
+import time
 from datetime import datetime
 from pathlib import Path
 
+CAPTURES_DIR: Path = Path(os.environ.get("TEAMS_CAPTURES_DIR",
+                                         str(Path(__file__).resolve().parent.parent / "captures")))
+# Inside the container, the captures dir is always /captures (the volume
+# mount point declared in docker-compose.yml).
+CONTAINER_CAPTURES_DIR: Path = Path("/captures")
+LOGS_DIR: Path = Path(os.environ.get("TEAMS_LOGS_DIR",
+                                     str(Path(__file__).resolve().parent.parent / "logs")))
+IFACE: str = os.environ.get("TEAMS_IFACE", "veth0-host")
+CAPTURE_FILTER: str = os.environ.get("TEAMS_CAPTURE_FILTER", "not arp and not icmp")
 
-NETNS = os.environ.get("TEAMS_NETNS", "teams-ns")
-IFACE = os.environ.get("TEAMS_IFACE", "veth0-teams")
-CAPTURES_DIR = Path("captures")
-LOG_DIR = Path("logs")
+# When running on the host (no veth0-host visible), transparently run
+# tshark inside the container via `docker exec`. Set DOCKER_EXEC=0 to
+# disable and assume you're inside the container.
+DOCKER_CONTAINER: str = os.environ.get("TEAMS_DOCKER_CONTAINER", "teams-agent")
+DOCKER_EXEC: bool = os.environ.get("DOCKER_EXEC", "1") not in ("0", "false", "no")
 
 
-def get_tshark_path():
-    """Find tshark binary."""
-    for path in ["/usr/bin/tshark", "/usr/local/bin/tshark"]:
-        if os.path.exists(path):
-            return path
+def _has_iface(iface: str) -> bool:
+    import socket
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                     iface.encode() + b"\x00")
+        s.close()
+        return True
+    except OSError:
+        return False
+
+
+def _container_path(host_path: Path) -> Path:
+    """Map a host captures-dir path to the corresponding path inside the
+    container. Falls back to /captures/<basename>."""
+    try:
+        rel = host_path.resolve().relative_to(CAPTURES_DIR.resolve())
+        return CONTAINER_CAPTURES_DIR / rel
+    except (ValueError, OSError):
+        return CONTAINER_CAPTURES_DIR / host_path.name
+
+
+def _needs_docker() -> bool:
+    return DOCKER_EXEC and not _has_iface(IFACE)
+
+
+def _container_iface(host_iface: str) -> str:
+    """If we're running on the host, the veth name doesn't exist in the
+    container. Translate veth0-host -> eth0 (the container's main iface).
+    Override with $TEAMS_CONTAINER_IFACE if your topology differs.
+    """
+    if not _needs_docker():
+        return host_iface
+    return os.environ.get("TEAMS_CONTAINER_IFACE", "eth0")
+
+
+def _maybe_docker_exec(cmd: list[str]) -> list[str]:
+    """If we should run via docker exec, wrap cmd; else return as-is."""
+    if not DOCKER_EXEC:
+        return cmd
+    if _has_iface(IFACE):
+        return cmd  # we're inside the container, run directly
+    return ["docker", "exec", "-i", DOCKER_CONTAINER, *cmd]
+
+
+def _tshark() -> str:
+    for p in ("tshark", "/usr/bin/tshark", "/usr/local/bin/tshark"):
+        if shutil.which(p) or os.path.exists(p):
+            return p
     return "tshark"
 
 
-def check_privileges():
-    """Check if user has packet capture privileges."""
-    try:
-        # Try running tshark to check privileges
-        result = subprocess.run(
-            ["sudo", "-n", "tshark", "-D"],
-            capture_output=True, timeout=5
-        )
-        if result.returncode == 0:
-            return "sudo"
-    except:
-        pass
-    
-    # Check if in wireshark group
-    result = subprocess.run(["groups"], capture_output=True, text=True)
-    if "wireshark" in result.stdout:
-        return "group"
-    
-    # Check if we can capture directly
-    try:
-        result = subprocess.run(
-            [get_tshark_path(), "-D"],
-            capture_output=True, timeout=5
-        )
-        if result.returncode == 0:
-            return "direct"
-    except:
-        pass
-    
-    return "sudo"  # Default to sudo
+def _session_id(name: str | None) -> str:
+    return name or datetime.now().strftime("teams_%Y%m%d_%H%M%S")
 
 
-def start_capture(session_id, interface=IFACE, netns=NETNS):
-    """Start tshark capture on the Teams network namespace interface."""
+def _pid_file(session: str) -> Path:
+    return CAPTURES_DIR / f"{session}.pid"
+
+
+def _pcap_file(session: str) -> Path:
+    return CAPTURES_DIR / f"{session}.pcap"
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return True  # exists from our POV
+    except OSError:
+        return False
+
+
+def start(args: argparse.Namespace) -> dict:
     CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    
-    pcap_file = CAPTURES_DIR / f"{session_id}.pcap"
-    jsonl_file = CAPTURES_DIR / f"{session_id}.jsonl"
-    pid_file = CAPTURES_DIR / f"{session_id}.pid"
-    
-    # Check if capture already running
-    if pid_file.exists():
-        old_pid = pid_file.read_text().strip()
-        if check_process(old_pid):
-            return {"status": "error", "error": "Capture already running", "pid": old_pid}
-    
-    tshark_path = get_tshark_path()
-    priv_method = check_privileges()
-    
-    # Build tshark command
-    capture_filter = "not arp and not icmp"
-    
-    cmd = []
-    if priv_method == "sudo":
-        cmd.extend(["sudo", "-n"])
-    
-    cmd.extend([
-        tshark_path,
-        "-i", interface,
-        "-f", capture_filter,
-        "-w", str(pcap_file),
-        "-f", "jsonl",  # Not valid tshark flag, use -T JSON instead
-    ])
-    
-    # For JSONL output, we need to use tshark with JSON output
-    # Actually, let's use mergecap approach or just write pcap
-    # Simplified: just write pcap and provide a way to decode it
-    
-    cmd = []
-    if priv_method == "sudo":
-        cmd.extend(["sudo", "-n"])
-    
-    cmd.extend([
-        tshark_path,
-        "-i", interface,
-        "-f", "not arp and not icmp",
-        "-w", str(pcap_file),
-        "-F", "pcap"
-    ])
-    
-    # Start tshark in network namespace
-    netns_cmd = ["ip", "netns", "exec", netns] + cmd
-    
-    try:
-        proc = subprocess.Popen(
-            netns_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE
+    session = _session_id(args.session)
+    pid_path = _pid_file(session)
+    pcap_path = _pcap_file(session)
+
+    if pid_path.exists():
+        try:
+            old = int(pid_path.read_text().strip())
+            if _is_running(old):
+                return {"status": "error",
+                        "error": f"capture '{session}' already running (pid {old})"}
+        except ValueError:
+            pass
+        pid_path.unlink(missing_ok=True)
+
+    iface = args.interface or IFACE
+    cap_filter = args.filter or CAPTURE_FILTER
+    tshark = _tshark()
+
+    write_path = _container_path(pcap_path) if _needs_docker() else pcap_path
+    cap_iface = _container_iface(iface)
+
+    if _needs_docker():
+        # We have to launch inside the container; do it as a single
+        # bash invocation so the pid file is written there too. We
+        # pre-create the pcap with 0666 and re-chmod after tshark
+        # opens it, so the host user (who owns the bind mount point)
+        # can actually read the result.
+        bpf = f"-Y {args.bpf}" if args.bpf else ""
+        bash_cmd = (
+            f": > {shlex.quote(str(write_path))} && "
+            f"chmod 666 {shlex.quote(str(write_path))} && "
+            f"tshark -i {shlex.quote(cap_iface)} -f {shlex.quote(cap_filter)} "
+            f"-w {shlex.quote(str(write_path))} -F pcap {bpf} "
+            f">/dev/null 2>/tmp/tshark_stderr & "
+            f"TSHARK_PID=$!; "
+            f"( sleep 2; chmod 666 {shlex.quote(str(write_path))} ) & "
+            f"echo $TSHARK_PID > {shlex.quote(str(_container_path(pid_path)))}; "
+            f"wait"
         )
-        
-        # Give it a moment to start
-        time.sleep(1)
-        
-        if proc.poll() is not None:
-            _, stderr = proc.communicate()
-            return {"status": "error", "error": f"tshark failed: {stderr.decode()}"}
-        
-        pid = str(proc.pid)
-        pid_file.write_text(pid)
-        
+        try:
+            proc = subprocess.Popen(
+                ["docker", "exec", "-d", DOCKER_CONTAINER,
+                 "bash", "-c", bash_cmd],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError as e:
+            return {"status": "error", "error": f"docker not found ({e})"}
+        except OSError as e:
+            return {"status": "error", "error": f"failed to start tshark: {e}"}
+
+        # The `docker exec -d` (daemon) form returns immediately. Give
+        # the container a moment to actually launch tshark and write
+        # the pid file.
+        time.sleep(1.0)
+        # Verify it actually started.
+        rc = subprocess.run(
+            ["docker", "exec", DOCKER_CONTAINER,
+             "test", "-f", str(_container_path(pid_path))],
+            capture_output=True,
+        )
+        if rc.returncode != 0:
+            return {"status": "error",
+                    "error": "tshark did not start inside the container"}
+        # Read the pid that was written.
+        rc = subprocess.run(
+            ["docker", "exec", DOCKER_CONTAINER,
+             "cat", str(_container_path(pid_path))],
+            capture_output=True, text=True,
+        )
+        try:
+            real_pid = int(rc.stdout.strip())
+        except ValueError:
+            return {"status": "error",
+                    "error": "could not read tshark pid from container"}
+
         return {
             "status": "ok",
             "action": "start",
-            "session": session_id,
-            "interface": interface,
-            "pcap_file": str(pcap_file),
-            "pid": pid
+            "session": session,
+            "interface": cap_iface,
+            "filter": cap_filter,
+            "pcap_file": str(pcap_path),
+            "pid": real_pid,
         }
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
 
+    # Local (inside-container) start.
+    cmd = [
+        tshark,
+        "-i", cap_iface,
+        "-f", cap_filter,
+        "-w", str(write_path),
+        "-F", "pcap",
+    ]
+    if args.bpf:
+        cmd += ["-Y", args.bpf]
 
-def stop_capture(session_id):
-    """Stop a running capture."""
-    pid_file = CAPTURES_DIR / f"{session_id}.pid"
-    
-    if not pid_file.exists():
-        return {"status": "error", "error": "No capture session found"}
-    
-    pid = pid_file.read_text().strip()
-    
     try:
-        os.kill(int(pid), signal.SIGTERM)
-        time.sleep(0.5)
-        pid_file.unlink()
-        
-        return {"status": "ok", "action": "stop", "session": session_id}
-    except ProcessLookupError:
-        pid_file.unlink()
-        return {"status": "ok", "action": "stop", "note": "Process already dead"}
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as e:
+        return {"status": "error", "error": f"tshark not found ({e})"}
+    except OSError as e:
+        return {"status": "error", "error": f"failed to start tshark: {e}"}
+
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        _, stderr = proc.communicate(timeout=2)
+        return {"status": "error",
+                "error": f"tshark exited immediately: {stderr.decode(errors='ignore').strip()}"}
+
+    pid_path.write_text(str(proc.pid))
+    return {
+        "status": "ok",
+        "action": "start",
+        "session": session,
+        "interface": cap_iface,
+        "filter": cap_filter,
+        "pcap_file": str(pcap_path),
+        "pid": proc.pid,
+    }
 
 
-def check_process(pid):
-    """Check if a process is running."""
+def stop(args: argparse.Namespace) -> dict:
+    session = args.session
+    if not session:
+        return {"status": "error", "error": "--session required"}
+    pid_path = _pid_file(session)
+    if not pid_path.exists():
+        return {"status": "error", "error": f"no capture session '{session}'"}
     try:
-        os.kill(int(pid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except:
-        return False
+        pid = int(pid_path.read_text().strip())
+        os.kill(pid, signal.SIGTERM)
+    except (ProcessLookupError, ValueError):
+        pid_path.unlink(missing_ok=True)
+        return {"status": "ok", "action": "stop",
+                "note": "process already gone", "session": session}
+    time.sleep(0.3)
+    if _is_running(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    pid_path.unlink(missing_ok=True)
+    return {"status": "ok", "action": "stop", "session": session,
+            "pcap_file": str(_pcap_file(session))}
 
 
-def status_capture(session_id=None):
-    """Check capture status."""
-    pid_files = list(CAPTURES_DIR.glob("*.pid"))
-    
-    if session_id:
-        pid_file = CAPTURES_DIR / f"{session_id}.pid"
-        if not pid_file.exists():
-            return {"status": "stopped", "session": session_id}
-        
-        pid = pid_file.read_text().strip()
-        running = check_process(pid)
-        
-        return {
-            "status": "running" if running else "stopped",
-            "session": session_id,
+def stop_via_docker(session: str) -> dict:
+    """When running on the host, ask the container to stop the capture."""
+    if not DOCKER_EXEC or _has_iface(IFACE):
+        return stop(argparse.Namespace(session=session))
+    # Find the pid file inside the container.
+    rc = subprocess.run(
+        ["docker", "exec", DOCKER_CONTAINER,
+         "bash", "-c", f"test -f /captures/{session}.pid && cat /captures/{session}.pid"],
+        capture_output=True, text=True,
+    )
+    if rc.returncode != 0 or not rc.stdout.strip():
+        return {"status": "error", "error": f"no capture session '{session}' in container"}
+    try:
+        pid = int(rc.stdout.strip())
+    except ValueError:
+        return {"status": "error", "error": "could not parse pid in container"}
+    # Send SIGTERM via nsenter-less approach: docker exec kill.
+    subprocess.run(
+        ["docker", "exec", DOCKER_CONTAINER, "kill", str(pid)],
+        capture_output=True,
+    )
+    subprocess.run(
+        ["docker", "exec", DOCKER_CONTAINER,
+         "rm", "-f", f"/captures/{session}.pid"],
+        capture_output=True,
+    )
+    return {"status": "ok", "action": "stop", "session": session,
+            "pcap_file": str(_pcap_file(session))}
+
+
+def status(args: argparse.Namespace) -> dict:
+    pid_files = sorted(CAPTURES_DIR.glob("*.pid"))
+    if not pid_files:
+        return {"status": "ok", "captures": [], "interface": IFACE}
+    out = []
+    for pf in pid_files:
+        session = pf.stem
+        try:
+            pid = int(pf.read_text().strip())
+            running = _is_running(pid)
+        except ValueError:
+            running = False
+            pid = None
+        pcap = _pcap_file(session)
+        out.append({
+            "session": session,
+            "running": running,
             "pid": pid if running else None,
-            "pcap_file": str(CAPTURES_DIR / f"{session_id}.pcap"),
-            "jsonl_file": str(CAPTURES_DIR / f"{session_id}.jsonl")
-        }
-    else:
-        captures = []
-        for pf in pid_files:
-            session = pf.stem
-            pid = pf.read_text().strip()
-            running = check_process(pid)
-            captures.append({
-                "session": session,
-                "status": "running" if running else "stopped",
-                "pid": pid if running else None
-            })
-        
-        return {"captures": captures}
+            "pcap_file": str(pcap),
+            "pcap_size": pcap.stat().st_size if pcap.exists() else 0,
+        })
+    return {"status": "ok", "interface": IFACE, "captures": out}
 
 
-def tail_capture(session_id, lines=20):
-    """Get recent captured packets from JSONL."""
-    jsonl_file = CAPTURES_DIR / f"{session_id}.jsonl"
-    
-    if not jsonl_file.exists():
-        return {"status": "error", "error": "No JSONL file found"}
-    
-    try:
-        with open(jsonl_file) as f:
-            all_lines = f.readlines()
-        
-        recent = all_lines[-lines:]
-        packets = [json.loads(line) for line in recent]
-        
-        return {"status": "ok", "packets": packets}
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+def status_via_docker() -> dict:
+    """List active captures in the container when running on the host."""
+    rc = subprocess.run(
+        ["docker", "exec", DOCKER_CONTAINER, "bash", "-c",
+         "ls /captures/*.pid 2>/dev/null || true"],
+        capture_output=True, text=True,
+    )
+    pid_files = [line.strip() for line in rc.stdout.splitlines() if line.strip()]
+    if not pid_files:
+        return {"status": "ok", "captures": [], "interface": IFACE,
+                "note": "queried via docker exec"}
+    out = []
+    for p in pid_files:
+        session = Path(p).stem
+        rc2 = subprocess.run(
+            ["docker", "exec", DOCKER_CONTAINER, "cat", p],
+            capture_output=True, text=True,
+        )
+        try:
+            pid = int(rc2.stdout.strip())
+            running = True
+        except ValueError:
+            pid = None
+            running = False
+        rc3 = subprocess.run(
+            ["docker", "exec", DOCKER_CONTAINER,
+             "stat", "-c", "%s", f"/captures/{session}.pcap"],
+            capture_output=True, text=True,
+        )
+        size = int(rc3.stdout.strip()) if rc3.returncode == 0 else 0
+        out.append({
+            "session": session,
+            "running": running,
+            "pid": pid,
+            "pcap_file": str(_pcap_file(session)),
+            "pcap_size": size,
+        })
+    return {"status": "ok", "interface": IFACE, "captures": out}
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Network capture for Teams traffic")
-    parser.add_argument("--start", action="store_true", help="Start capture")
-    parser.add_argument("--stop", action="store_true", help="Stop capture")
-    parser.add_argument("--status", action="store_true", help="Check capture status")
-    parser.add_argument("--tail", type=int, help="Show last N packets")
-    parser.add_argument("--session", help="Session ID")
-    parser.add_argument("--interface", default=IFACE, help="Network interface")
-    parser.add_argument("--netns", default=NETNS, help="Network namespace")
-    
-    args = parser.parse_args()
-    
-    import time  # Import here for delay functions
-    
+def main() -> None:
+    p = argparse.ArgumentParser(description="Network capture on the host-side veth")
+    p.add_argument("--start", action="store_true")
+    p.add_argument("--stop", action="store_true")
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--session", help="Session name (default: timestamp)")
+    p.add_argument("--interface", help=f"Override interface (default: {IFACE})")
+    p.add_argument("--filter", help=f"Override capture filter (default: {CAPTURE_FILTER!r})")
+    p.add_argument("--bpf", help="Display filter (tshark -Y) applied to saved packets")
+    args = p.parse_args()
+
     if args.start:
-        if not args.session:
-            args.session = datetime.now().strftime("%Y%m%d_%H%M%S")
-        result = start_capture(args.session, args.interface, args.netns)
+        result = start(args)
     elif args.stop:
-        if not args.session:
-            print("ERROR: --session required for stop", file=sys.stderr)
-            sys.exit(1)
-        result = stop_capture(args.session)
+        # Choose between direct stop and docker-exec stop.
+        if _needs_docker():
+            result = stop_via_docker(args.session)
+        else:
+            result = stop(args)
     elif args.status:
-        result = status_capture(args.session)
-    elif args.tail is not None:
-        if not args.session:
-            print("ERROR: --session required for tail", file=sys.stderr)
-            sys.exit(1)
-        result = tail_capture(args.session, args.tail)
+        if _needs_docker():
+            result = status_via_docker()
+        else:
+            result = status(args)
     else:
-        result = {"status": "error", "error": "No action specified"}
-    
+        if _needs_docker():
+            result = status_via_docker()
+        else:
+            result = status(args)
     print(json.dumps(result, indent=2))
     sys.exit(0 if result.get("status") == "ok" else 1)
 

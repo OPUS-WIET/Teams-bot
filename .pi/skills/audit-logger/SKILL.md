@@ -1,39 +1,28 @@
 ---
 name: audit-logger
-description: Records every tool invocation to a structured JSON log file
-  (logs/audit.jsonl). Each entry captures timestamp, tool name, parameters,
-  result status, and duration. Call this after EVERY tool execution.
+description: "Records every tool invocation to a structured JSON log file (logs/audit.jsonl). Each entry captures timestamp, tool name, parameters, result status, and duration. Call this after EVERY tool execution."
 ---
 
 # Audit Logger
 
 ## Log a tool call
 
-    python tools/audit_logger.py \
-      --tool clicker \
-      --params '{"x": 142, "y": 87, "button": "left"}' \
-      --status ok \
-      --duration_ms 123
+    tool audit --tool clicker --params '{"x": 142, "y": 87, "button": "left"}' --status ok --duration-ms 123
 
 ## Log a tool failure
 
-    python tools/audit_logger.py \
-      --tool ui-parser \
-      --params '{"image": "/tmp/screen.png"}' \
-      --status error \
-      --error "OmniParser model not loaded" \
-      --duration_ms 50
+    tool audit --tool parse --params '{"image": "/tmp/screen.png"}' --status error --error "OmniParser model not loaded" --duration-ms 50
 
 ## Log a lifecycle event
 
-    python tools/audit_logger.py --event task_start --detail "Send message to Jan Kowalski"
-    python tools/audit_logger.py --event task_end   --detail "completed" --iterations 7
-    python tools/audit_logger.py --event agent_start
-    python tools/audit_logger.py --event agent_stop
+    tool audit --event task_start --detail "Send message to Jan Kowalski"
+    tool audit --event task_end --detail "completed" --iterations 7
+    tool audit --event agent_start
+    tool audit --event agent_stop
 
 ## View recent log entries
 
-    python tools/audit_logger.py --tail 20
+    tool audit --tail 20
 
 ## Output format (JSONL)
 
