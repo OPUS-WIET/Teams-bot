@@ -1,93 +1,139 @@
 ---
 name: av-virtual-devices
-description: "Speaks text (TTS) or plays a WAV file into the running Teams call via the container's PulseAudio virtual microphone. The browser uses a PulseAudio null-sink as its real microphone source; injecting audio writes to that sink so the other party hears it without restarting Chromium. Load this skill when the user asks to speak in a call, send a voice message, announce something, or play audio into the mic."
+description: "Speaks text (TTS) or plays a WAV file into the running Teams call via Web Audio API + RTCPeerConnection track replacement. The browser uses a fake audio device (always present, silent by default); a controller overrides RTCPeerConnection to capture all instances and replaces the audio sender's track on demand so the other party hears the injected audio without restarting Chromium. Load this skill when the user asks to speak in a call, send a voice message, announce something, or play audio into the mic."
 ---
 
-# AV Virtual Devices (PulseAudio virtual mic)
+# Audio injection into a Teams call
 
-## Architecture
+## TL;DR
 
-```
-┌──────────────────────────────────────────────────┐
-│  Container: pulseaudio daemon (dummy mode)       │
-│  ┌────────────────────────────────────────────┐  │
-│  │ null-sink "virtual_mic" (default sink)     │  │
-│  │   ▲ monitor source "virtual_mic.monitor"   │  │
-│  │   │     (default source = browser's mic)   │  │
-│  │   └────────────────────────────────────────┘  │
-│  └────────────────────────────────────────────┘  │
-└─────────────┬────────────────────────────────────┘
-              ▼
-        Chromium (no --use-fake-device-for-media-stream)
-        getUserMedia() picks up virtual_mic.monitor
-        WebRTC → remote party
+```bash
+# Speak text mid-call (no restart, call preserved, mic stays unmuted)
+tool stream --speak "Hi, it's user 1. Container test 123."
+
+# Play a WAV file mid-call
+tool stream --inject-audio /home/kacper/Teams-bot/data/my-recording.wav
+
+# Verify the setup (PulseAudio sink exists, fake mic is the default device)
+tool stream --silent-call
 ```
 
-The container starts PulseAudio on boot (in `entrypoint.sh`); the
-null-sink `virtual_mic` and its monitor are created there. The
-browser uses real audio devices, so any audio written to
-`virtual_mic` is what the other party hears.
+The injection is one-shot: the message plays once, then the mic goes back
+to silence. Multiple messages in a row work without any restart.
 
-## Verify the setup
+## Architecture (how it actually works)
 
-    tool stream --silent-call
+The implementation is **Web Audio API + RTCPeerConnection track
+replacement**, not a real virtual microphone. The reason: headless
+Chromium does not enumerate PulseAudio audio inputs (getUserMedia fails
+with `NotFoundError`), so any approach that depends on the browser
+seeing a real audio source is dead on arrival.
 
-Returns a JSON dump of `pactl list short sinks` / `sources` and
-the default source/sink. Use this if the other party reports
-"no audio" — first sanity check.
+What we do instead:
 
-Expected output:
+```
+┌──────────────────────────────────────────────────────────────┐
+│  Container: Chromium (headless)                              │
+│  ┌──────────────────────────────────────────────────────┐    │
+│  │ --use-fake-device-for-media-stream                   │    │
+│  │ --use-file-for-fake-audio-capture=/data/fake-audio.wav│   │
+│  │   (60 s of silence; cached in memory at startup)    │    │
+│  └──────────────────────────────────────────────────────┘    │
+│                          │                                   │
+│                          ▼                                   │
+│  getUserMedia() → "Fake Default Audio Input" track           │
+│                          │                                   │
+│                          ▼                                   │
+│  RTCPeerConnection ──sender──▶ audio track ──▶ WebRTC ──▶   │
+│  ▲                                                           │
+│  │ tracked by init-script controller (window.__teamsSpeak)  │
+│  │ on --speak: replace sender.track with TTS track, play,   │
+│  │ restore original (silent) track.                         │
+└──────────────────────────────────────────────────────────────┘
+```
 
-    {
-      "status": "ok",
-      "virtual_mic_sink": true,
-      "virtual_mic_monitor": true,
-      "default_sink": "virtual_mic",
-      "default_source": "virtual_mic.monitor",
-      ...
-    }
+A small controller is installed on every page load via
+`page.add_init_script()`. The controller:
 
-## Speak text into the call (TTS, one-shot)
+1. Overrides `window.RTCPeerConnection` to capture every instance Teams
+   creates.
+2. Exposes `window.__teamsSpeak(wavBase64)` which:
+   - Finds every audio sender across all captured peer connections
+   - Decodes the WAV via `AudioContext.decodeAudioData()`
+   - Calls `sender.replaceTrack(ttsTrack)` on each audio sender
+   - Plays the buffer once via `AudioBufferSourceNode`
+   - On `source.onended`, calls `sender.replaceTrack(originalTrack)`
+     to put the silent track back
+   - Stops the temporary track and closes the AudioContext
 
-    tool stream --speak "Hi, it's user 1 from here. Container test 123."
+The default silent track is always present, so the mic button stays
+in its normal (unmuted) state. The replace is transparent to Teams'
+UI; the user just hears TTS where there was silence.
 
-Behind the scenes:
-1. `edge-tts` synthesises the text to an MP3 (in-memory then written to a temp file)
-2. `ffmpeg` converts the MP3 → 16 kHz mono PCM WAV
-3. `docker compose exec agent paplay --device=virtual_mic /data/<file>.wav`
-   plays the WAV into the null-sink
-4. The temp MP3 + WAV are deleted after playback
-5. The browser's WebRTC stream picks it up; remote party hears the message once
-6. **No Chromium restart, no call drop**
+## Commands
 
-Useful flags:
+### Speak text (TTS, one-shot)
+
+    tool stream --speak "Hi, it's user 1. Container test 123."
+
+Flags:
 - `--voice en-US-JennyNeural` (default; other voices: `en-US-GuyNeural`, `en-GB-RyanNeural`, etc.)
 - `--keep-file` (debugging: don't delete the temp WAV)
 
-## Play an existing WAV file
+Internally:
+1. `edge-tts` → MP3
+2. `ffmpeg` → 16 kHz mono PCM WAV
+3. WAV → base64 → injected into the page
+4. `__teamsSpeak(base64)` runs in the page, plays once, restores
+5. MP3 and WAV are deleted from the host's data dir
 
-    tool stream --inject-audio /path/to/file.wav
+### Play an existing WAV file
 
-The file must be readable inside the container, so it must live
-under `TEAMS_DATA_DIR` (default: `./data/`). Absolute paths
-outside that directory are NOT visible to the container (only
-`/data/` is bind-mounted). The audio plays once into the virtual
-mic, then `paplay` exits.
+    tool stream --inject-audio /home/kacper/Teams-bot/data/my-recording.wav
 
-## How "one-shot" works (why it doesn't loop)
+Same mechanism as `--speak`, just skipping the TTS generation step.
+The file must be on the host (the data dir is bind-mounted into the
+container at `/data/`, so the page can also fetch from there via
+CDP, but for `--inject-audio` we ship the file as a data URL
+embedded in the JS call).
 
-`paplay` is a regular PulseAudio client. It opens the WAV,
-streams its samples to the sink, and exits when EOF is reached.
-After `paplay` exits, no client is writing to the sink, so the
-monitor source produces silence. The browser's getUserMedia
-sees silence and transmits silence. The remote party hears
-nothing until the next `--speak` / `--inject-audio` call.
+### Verify the setup
 
-This is fundamentally different from the previous
-`--use-file-for-fake-audio-capture` mechanism, which **cached
-the file in memory at startup and looped it forever** (see
-`media/audio/simple_sources.cc` in Chromium source — the file is
-read into a `base::HeapArray<uint8_t>` and never re-read).
+    tool stream --silent-call
+
+Reports PulseAudio state and confirms the `virtual_mic` null-sink
+is set up (kept for testing the PulseAudio plumbing even though
+the actual injection path doesn't use it). Returns the default
+sink/source plus the sink list.
+
+### LEGACY: paplay into virtual_mic (debugging only)
+
+    tool stream --inject-via-paplay /path/to/file.wav
+
+Plays a WAV into the `virtual_mic` null-sink via `paplay`. This
+**does not** inject audio into a Teams call — headless Chromium
+does not see PulseAudio sources, so the WebRTC stream never picks
+up the paplay audio. Kept around so you can verify that the
+PulseAudio plumbing in `entrypoint.sh` is still working (run
+`--silent-call` first, then `--inject-via-paplay` and listen to
+the host if it has a connected audio device).
+
+## What "one-shot" actually means here
+
+Unlike the previous `--use-file-for-fake-audio-capture` mechanism
+(which read the file into a `base::HeapArray<uint8_t>` at startup
+and looped it forever — see `media/audio/simple_sources.cc` in
+Chromium source), the Web Audio API path has the JS script manage
+the track lifetime:
+
+1. JS captures the original (silent) track reference
+2. JS replaces it with a TTS-only track
+3. JS waits for `source.onended` (~0.5–30 s depending on the message)
+4. JS restores the original track
+5. The browser's WebRTC stream is back to silence
+
+There is no file caching and no loop. If you don't send another
+`--speak`, the mic just produces silence.
 
 ## Multiple TTS in a row (no restart between)
 
@@ -95,39 +141,62 @@ read into a `base::HeapArray<uint8_t>` and never re-read).
     sleep 1
     tool stream --speak "Second message"
 
-Each invocation is independent. The first call's `paplay` exits,
-silence returns, then the second call's `paplay` plays. No
-glitches, no overlap, no Chromium restart.
+Each call is independent. The first call's TTS plays, the original
+silent track is restored, then the second call's TTS plays. No
+glitches, no overlap, no Chromium restart, no mic state change.
 
-## What you CANNOT do (limitations of paplay)
+## What you CANNOT do (limitations)
 
-- **Stop mid-playback**: `paplay` plays the file to the end. To
-  interrupt, you'd need to send SIGTERM to the paplay process
-  inside the container (`docker exec agent pkill paplay`).
-- **Real-time mixing**: simple layered audio (e.g., background
-  music + TTS at the same time) requires using `parec` /
-  `pacat` or a Python `pulsectl` script — not implemented here.
-- **Voice-only audio from the host microphone**: there's no
-  host mic. TTS / file injection is the only audio source.
+- **Stop mid-playback**: the JS plays the buffer to the end. There
+  is no kill switch. (You could send a JS command that calls
+  `source.stop()` on the in-progress `AudioBufferSourceNode`, but
+  it's not exposed via the tool.)
+- **Real-time mixing** (e.g., background music + TTS at the same
+  time): the script only handles a single source at a time.
+- **Use the host's real microphone**: the container has no mic
+  device, and headless Chromium wouldn't see it anyway. TTS / file
+  injection is the only audio source.
 
-## How the setup was built (one-time, in `entrypoint.sh`)
+## When something doesn't work
 
-    pulseaudio --daemonize --system=false --exit-idle-time=-1 --disable-shm
-    # /etc/pulse/daemon.conf.d/teams.conf: allow-root = yes, exit-idle-time = -1
-    # /etc/pulse/default.pa.d/teams-virtual-mic.pa:
-    #   load-module module-null-sink sink_name=virtual_mic ...
-    #   set-default-source virtual_mic.monitor
-    #   set-default-sink virtual_mic
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `tool stream --speak` returns `js_error: no audio senders found` | No active call | Start a call first; the function only works during a call |
+| `js_error: replaceTrack failed on all senders` | The peer connection rejected the track (rare; usually a Teams reconnection state) | Wait a few seconds and retry; if it persists, hang up and re-call |
+| `Duration_s ~ audio_duration_s + ~1s` | Normal; includes Chromium round-trip + AudioContext setup | None needed |
+| `getUserMedia` fails (only visible if you call it manually via `tool browser --evaluate`) | Page is `about:blank` or the fake-device flags were removed from `entrypoint.sh` | Navigate to Teams; if flags are missing, rebuild the image |
+| `--inject-via-paplay` does nothing in a call | Expected; headless Chromium doesn't see PulseAudio sources | Use `--speak` or `--inject-audio` instead |
 
-Chromium is launched without `--use-fake-device-for-media-stream`
-and without `--use-file-for-fake-audio-capture=...`, so it uses
-real devices. The monitor of `virtual_mic` is the default source
-in PulseAudio, so Chromium picks it up automatically.
+## How the setup was built (one-time, in `entrypoint.sh` + `tools/stream.py`)
 
-## Audit
+**`entrypoint.sh`** launches Chromium with:
 
-`tool stream --speak` and `--inject-audio` don't currently write
-to `logs/audit.jsonl` themselves (the host-side wrapper just
-shells out to `docker compose exec`). For audit purposes, the
-TTS text and duration are in the JSON returned on stdout; the
-host can pipe that into `tool audit` if needed.
+    --use-fake-ui-for-media-stream
+    --use-fake-device-for-media-stream
+    --use-file-for-fake-audio-capture=/data/fake-audio.wav
+
+The fake-audio-capture file is generated as 60 s of silence at
+container start (so the mic produces silence until the JS script
+replaces the track).
+
+It also starts PulseAudio in dummy mode and creates a `virtual_mic`
+null-sink — this is kept for `--silent-call` / `--inject-via-paplay`
+to verify, but is not on the in-call injection path.
+
+**`tools/stream.py`** has the JS controller as a string constant
+(`AUDIO_INJECTOR_INIT_SCRIPT`). On every `--speak` / `--inject-audio`
+call, the tool:
+
+1. Connects to the running Chromium via Playwright CDP.
+2. Calls `ctx.add_init_script(controller_js)` so the script runs on
+   every future page load.
+3. Also calls `page.evaluate(controller_js)` on the current page
+   (add_init_script only applies to future loads, not the current
+   one).
+4. Reads the WAV file as base64.
+5. Calls `page.evaluate('async (b64) => await window.__teamsSpeak(b64)', b64)`.
+6. Waits for the JS to return (the `source.onended` promise).
+7. Returns the result as JSON.
+
+The controller is idempotent (`window.__teamsAudioInjectorInstalled`
+flag), so re-installation is a no-op.

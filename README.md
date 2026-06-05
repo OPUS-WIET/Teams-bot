@@ -17,8 +17,8 @@ inside a single Docker container.
 │                                                              │
 │  ┌─ main netns ─────────────┐    ┌─ teams-ns netns ─────┐  │
 │  │  tools, tshark           │◄──►│  chromium (headless) │  │
-│  │  veth0-host (capture)    │ veth│  CDP :9222, virtual  │  │
-│  │  pulseaudio (virtual_mic)│    │  mic, TTS injection  │  │
+│  │  veth0-host (capture)    │ veth│  CDP :9222, TTS via  │  │
+│  │  pulseaudio (side setup) │    │  Web Audio API       │  │
 │  └──────────────────────────┘    └──────────────────────┘  │
 │                                                              │
 │  entrypoint.sh supervises both                               │
@@ -31,7 +31,7 @@ inside a single Docker container.
 |---|---|
 | Host-side `install.sh` for many distros | Single Dockerfile, one base image |
 | Network namespace created on the **host** | Netns + veth pair created **inside the container** |
-| `v4l2loopback` + PulseAudio for fake A/V | PulseAudio null-sink "virtual_mic" + Chromium's real audio device path (audio can be injected mid-call via `paplay`) |
+| `v4l2loopback` + PulseAudio for fake A/V | Chromium's `--use-fake-device-for-media-stream` (silent by default) + Web Audio API / RTCPeerConnection track replacement to inject TTS mid-call |
 | `pynput` (X11) for input | Playwright CDP `Input.dispatch*` |
 | `mss` + `Xlib` + `xdotool` for capture | Playwright `Page.screenshot` |
 | `tool browser` relaunched a Chromium each call | One long-running Chromium, tools `connect_over_cdp` |
@@ -63,13 +63,20 @@ tool capture -o captures/first.png
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Start Chromium with CDP (any Chromium 120+ works)
+# 2. Start Chromium with CDP (any Chromium 120+ works).
+#    The fake-device + silent-file combo gives a working mic that
+#    produces silence by default. Audio is injected via Web Audio
+#    API by `tool stream --speak` / `--inject-audio` (see
+#    .pi/skills/av-virtual-devices/SKILL.md).
+ffmpeg -f lavfi -i anullsrc=r=16000:cl=mono -t 60 -ac 1 -ar 16000 \
+    -f wav $PWD/data/fake-audio.wav -y
 chromium --headless=new --no-sandbox \
   --remote-debugging-port=9222 \
   --remote-debugging-address=127.0.0.1 \
   --user-data-dir=$PWD/data/chromium-profile \
   --use-fake-ui-for-media-stream \
   --use-fake-device-for-media-stream \
+  --use-file-for-fake-audio-capture=$PWD/data/fake-audio.wav \
   --window-size=1920,1080 \
   about:blank &
 
@@ -97,7 +104,7 @@ running browser via CDP.
 | `tool net` | Start / stop / status tshark capture on the veth |
 | `tool contacts` | List / find / validate the contacts allowlist |
 | `tool login` | Drive the Teams login flow (env-based creds) |
-| `tool stream` | Generate audio (tone / TTS) and video files; `--speak` / `--inject-audio` plays TTS or WAV into the virtual mic |
+| `tool stream` | Generate audio (tone / TTS) and video files; `--speak` / `--inject-audio` injects TTS or WAV into the active call via Web Audio API |
 | `tool audit` | Write to / read from the JSONL audit log |
 
 Standard viewport: **1920×1080** — fixed by the browser launch flags.
