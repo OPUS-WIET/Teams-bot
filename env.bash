@@ -67,6 +67,7 @@ tool() {
         type)       cmd="type_text" ;;
         login)      cmd="login_teams" ;;
         audit|logger) cmd="audit_logger" ;;
+        transcribe) cmd="transcribe" ;;
     esac
 
     local tool_path="${tools_dir}/${cmd}.py"
@@ -102,6 +103,7 @@ Commands:
   contacts             Manage approved contacts (allowlist)
   login (login_teams)  Drive the Teams login flow against the running browser
   stream               Generate fake video/audio files for the browser
+  transcribe           Watch data/transcripts/ for new transcription files
   audit (audit_logger) Structured JSONL audit log
 
 Global env:
@@ -124,7 +126,7 @@ if [[ -n "$BASH_VERSION" ]] && [[ ":$SHELLOPTS:" != *":nounset:"* ]]; then
         COMPREPLY=()
         cur="${COMP_WORDS[COMP_CWORD]}"
         if [ $COMP_CWORD -eq 1 ]; then
-            COMPREPLY=( $(compgen -W "browser capture click type scroll map net contacts login stream audit help" -- "$cur") )
+            COMPREPLY=( $(compgen -W "browser capture click type scroll map net contacts login stream transcribe audit help" -- "$cur") )
         fi
     }
     complete -F _tool_complete tool 2>/dev/null || true
