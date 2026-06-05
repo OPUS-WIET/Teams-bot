@@ -156,6 +156,24 @@ start_pulseaudio() {
 start_pulseaudio
 
 # ---------------------------------------------------------------------------
+# 3a. Generate the default silent file that the fake audio device plays.
+#     We use a long file (60s of silence) so the loop is inaudible; TTS
+#     is injected via Web Audio API track replacement (see
+#     tools/stream.py --speak / --inject-audio), not by swapping this file.
+# ---------------------------------------------------------------------------
+FAKE_AUDIO="${TEAMS_DATA_DIR:-/data}/fake-audio.wav"
+if [ ! -s "$FAKE_AUDIO" ]; then
+    log "generating default fake-audio.wav (60s silence)"
+    python3 - <<'PY' "$FAKE_AUDIO"
+import sys, wave
+path = sys.argv[1]
+with wave.open(path, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+    w.writeframes(b"\x00\x00" * 16000 * 60)
+PY
+fi
+
+# ---------------------------------------------------------------------------
 # 4. Chromium launch command. Runs in the main network namespace.
 #    CDP is bound to 0.0.0.0 so the host can reach it via the
 #    published port.
@@ -178,11 +196,16 @@ CHROMIUM_CMD=(
     # gets "Connection reset by peer".
     --remote-allow-origins=*
     --user-data-dir="$PROFILE_DIR"
-    # Auto-accept getUserMedia permission dialogs. We use a real
-    # virtual microphone (see PulseAudio setup above) instead of the
-    # fake-device/file-capture combo, so that audio can be injected
-    # mid-call without restarting Chromium.
+    # Auto-accept getUserMedia permission dialogs.
+    # We use the FAKE device (synthetic, always present) so that
+    # getUserMedia() succeeds in headless mode — headless Chromium
+    # does NOT enumerate PulseAudio audio inputs. The fake device
+    # plays the file below; we keep a long silent file as the default
+    # so the mic is silent until audio is injected via Web Audio API
+    # track replacement (see tools/stream.py --speak / --inject-audio).
     --use-fake-ui-for-media-stream
+    --use-fake-device-for-media-stream
+    --use-file-for-fake-audio-capture="$FAKE_AUDIO"
     --autoplay-policy=no-user-gesture-required
     about:blank
 )

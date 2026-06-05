@@ -1,21 +1,42 @@
 #!/usr/bin/env python3
-"""Generate fake media for the browser, and inject audio into the
-container's PulseAudio virtual microphone.
+"""Generate fake media for the browser, and inject audio into an
+active Teams call via Web Audio API + RTCPeerConnection track
+replacement.
 
-There are no kernel devices, no v4l2 loopback — the running Chromium
-uses a PulseAudio null-sink ("virtual_mic") as its real microphone
-(see entrypoint.sh). This tool can:
+How it works:
+  - Chromium is launched with `--use-fake-device-for-media-stream`
+    and a silent `--use-file-for-fake-audio-capture` file, so
+    getUserMedia() always returns a working (silent) audio track.
+    (Headless Chromium does not enumerate PulseAudio audio inputs,
+    so the virtual_mic approach alone won't work.)
+  - When the user calls `tool stream --speak "..."` (or
+    `--inject-audio`), this tool installs a small init script in
+    the active page that overrides RTCPeerConnection to capture
+    all instances, then on demand:
+      1. decodes the WAV via AudioContext
+      2. replaces the audio sender's track on every captured
+         RTCPeerConnection with a TTS-only track
+      3. plays the TTS once
+      4. restores the original (silent) track
+  - The PulseAudio virtual_mic is also set up in entrypoint.sh as
+    a side capability; the legacy `--inject-via-paplay` flag
+    uses it. (Useful when no call is active and you just want to
+    verify the PulseAudio plumbing.)
 
-  - generate WAV / MP3 / y4m files (legacy file-based mode, kept for
-    debugging and for the `--tts` shortcut that writes a file)
-  - INJECT audio into the virtual mic on the live container
-    (`--speak`, `--inject-audio`), playing it through Chromium's
-    mic → WebRTC → remote party without restarting the browser.
+Commands:
+  --speak TEXT              TTS + Web Audio API injection (default path)
+  --inject-audio FILE       Web Audio API injection of an existing WAV
+  --inject-via-paplay FILE  legacy path: paplay into the virtual_mic sink
+  --silent-call             verify Chromium + the init script are ready
+  --tts TEXT                write TTS to a file (no playback)
+  --generate-tone, --generate-silence, --convert, --video-smpte
+                            pure file generation
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -224,9 +245,215 @@ def verify_silent_call() -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Audio injection via Web Audio API + RTCPeerConnection track replacement
+# ---------------------------------------------------------------------------
+#
+# This is the primary injection path. It works in headless Chromium,
+# which does NOT enumerate PulseAudio audio inputs. Instead we use the
+# fake-device track (always present) as the default silent source,
+# then on --speak we replace it on the existing peer connection with
+# a TTS track for the duration of the message.
+#
+# The controller is installed via page.add_init_script() so it runs
+# at page load (and on every navigation). The controller is idempotent:
+# re-installation is a no-op.
+
+AUDIO_INJECTOR_INIT_SCRIPT = r"""
+(function () {
+    if (window.__teamsAudioInjectorInstalled) return;
+    window.__teamsAudioInjectorInstalled = true;
+
+    // Capture every RTCPeerConnection constructed on this page. We need
+    // the instances to find audio senders and replace their tracks.
+    const OriginalPC = window.RTCPeerConnection;
+    const peerConnections = [];
+    window.__teamsPeerConnections = peerConnections;
+
+    function PatchedPC() {
+        const pc = new OriginalPC(...arguments);
+        peerConnections.push(pc);
+        return pc;
+    }
+    PatchedPC.prototype = OriginalPC.prototype;
+    if (OriginalPC.generateCertificate) {
+        PatchedPC.generateCertificate = OriginalPC.generateCertificate.bind(OriginalPC);
+    }
+    if (OriginalPC.prototype) {
+        PatchedPC.prototype.constructor = PatchedPC;
+    }
+    Object.setPrototypeOf(PatchedPC, OriginalPC);
+    window.RTCPeerConnection = PatchedPC;
+
+    // The speak function: take a base64-encoded WAV, decode it via
+    // AudioContext, create a new MediaStreamTrack, replace every audio
+    // sender's track on every captured peer connection, play once, then
+    // restore the original track.
+    window.__teamsSpeak = async function (wavBase64) {
+        // Find audio senders across all live peer connections.
+        const audioSenders = [];
+        const livePCs = peerConnections.filter(
+            (pc) => pc.connectionState !== "closed" && pc.connectionState !== "failed"
+        );
+        for (const pc of livePCs) {
+            try {
+                for (const sender of pc.getSenders()) {
+                    if (sender.track && sender.track.kind === "audio") {
+                        audioSenders.push({ sender, originalTrack: sender.track });
+                    }
+                }
+            } catch (e) { /* ignore */ }
+        }
+
+        if (audioSenders.length === 0) {
+            return { ok: false, error: "no audio senders found",
+                     peer_connections: peerConnections.length,
+                     live_peer_connections: livePCs.length };
+        }
+
+        // Decode base64 -> ArrayBuffer -> AudioBuffer.
+        let audioBuffer, ctx, dest, source, newTrack;
+        try {
+            const bin = atob(wavBase64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+            ctx = new (window.AudioContext || window.webkitAudioContext)();
+            audioBuffer = await ctx.decodeAudioData(bytes.buffer);
+
+            dest = ctx.createMediaStreamDestination();
+            source = ctx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(dest);
+            newTrack = dest.stream.getAudioTracks()[0];
+        } catch (e) {
+            if (ctx) try { await ctx.close(); } catch (_) {}
+            return { ok: false, error: "decode/setup failed: " + e.message };
+        }
+
+        // Replace the track on every audio sender.
+        let replaced = 0;
+        for (const { sender } of audioSenders) {
+            try {
+                await sender.replaceTrack(newTrack);
+                replaced++;
+            } catch (e) { /* some senders may not allow replacement */ }
+        }
+
+        if (replaced === 0) {
+            try { newTrack.stop(); } catch (_) {}
+            try { await ctx.close(); } catch (_) {}
+            return { ok: false, error: "replaceTrack failed on all senders",
+                     senders_found: audioSenders.length };
+        }
+
+        // Play and wait for completion.
+        const t0 = performance.now();
+        source.start(0);
+        await new Promise((resolve) => { source.onended = resolve; });
+        const played_ms = Math.round(performance.now() - t0);
+
+        // Restore the original (silent) track on every sender.
+        for (const { sender, originalTrack } of audioSenders) {
+            try { await sender.replaceTrack(originalTrack); } catch (e) { /* ignore */ }
+        }
+
+        // Cleanup.
+        try { newTrack.stop(); } catch (_) {}
+        try { await ctx.close(); } catch (_) {}
+
+        return {
+            ok: true,
+            audio_duration_s: Math.round(audioBuffer.duration * 100) / 100,
+            played_ms,
+            senders_found: audioSenders.length,
+            senders_replaced: replaced,
+        };
+    };
+})();
+"""
+
+
+def _connect_browser():
+    """Open a Playwright CDP connection to the running Chromium.
+
+    Returns (playwright, browser, context, page) — caller is responsible
+    for stopping the playwright instance.
+    """
+    from _cdp import connect  # local import to avoid loading playwright at module import
+    return connect()
+
+
+def inject_audio_via_js(host_wav: Path) -> dict:
+    """Play a WAV file on the host into the active Teams call via
+    Web Audio API + RTCPeerConnection track replacement.
+
+    The browser must be on a page with active audio senders (e.g.
+    a Teams call). The first call installs the audio-injector
+    init script in the browser context; subsequent calls reuse it.
+    """
+    if not host_wav.exists():
+        return {"status": "error", "error": f"file not found: {host_wav}"}
+    wav_bytes = host_wav.read_bytes()
+    wav_base64 = base64.b64encode(wav_bytes).decode("ascii")
+
+    t0 = time.time()
+    try:
+        with _connect_browser() as (_, _browser, ctx, page):
+            # Install the controller (idempotent).
+            ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
+            # Inject the controller into the *current* page as well
+            # (add_init_script only runs on future page loads). This
+            # is idempotent too.
+            page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
+            # Speak.
+            result = page.evaluate(
+                "async (b64) => await window.__teamsSpeak(b64)",
+                wav_base64,
+            )
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "action": "inject_audio_via_js",
+                "file": str(host_wav), "error": f"CDP/playwright error: {e}"}
+
+    duration_s = time.time() - t0
+    if not result.get("ok"):
+        return {"status": "error", "action": "inject_audio_via_js",
+                "file": str(host_wav),
+                "duration_s": round(duration_s, 2),
+                "js_error": result.get("error"),
+                "senders_found": result.get("senders_found"),
+                "live_peer_connections": result.get("live_peer_connections"),
+                "peer_connections": result.get("peer_connections")}
+
+    return {"status": "ok", "action": "inject_audio_via_js",
+            "file": str(host_wav),
+            "duration_s": round(duration_s, 2),
+            "audio_duration_s": result.get("audio_duration_s"),
+            "played_ms": result.get("played_ms"),
+            "senders_replaced": result.get("senders_replaced")}
+
+
 def inject_audio(host_wav: Path, keep_file: bool = False) -> dict:
-    """Play a WAV file on the host through the container's virtual_mic
-    sink via `paplay`. Blocks until paplay exits.
+    """Play a WAV file into the active call via Web Audio API
+    track replacement (the primary path). See inject_audio_via_js.
+    """
+    result = inject_audio_via_js(host_wav)
+
+    if not keep_file and host_wav.parent == DATA_DIR \
+            and host_wav.name.startswith("teams-tts-") \
+            and host_wav.suffix == ".wav":
+        try:
+            host_wav.unlink()
+        except OSError:
+            pass
+    return result
+
+
+def inject_audio_via_paplay(host_wav: Path, keep_file: bool = False) -> dict:
+    """Legacy: play a WAV file on the host through the container's
+    virtual_mic sink via `paplay`. Only works if a real audio input
+    is visible to Chromium (it isn't, in headless mode).
+    Kept around for testing the PulseAudio plumbing.
     """
     if not host_wav.exists():
         return {"status": "error", "error": f"file not found: {host_wav}"}
@@ -239,26 +466,20 @@ def inject_audio(host_wav: Path, keep_file: bool = False) -> dict:
     )
     duration_s = time.time() - t0
 
-    if not keep_file and host_wav.parent == DATA_DIR \
-            and host_wav.name.startswith("teams-tts-") \
-            and host_wav.suffix == ".wav":
-        try:
-            host_wav.unlink()
-        except OSError:
-            pass
-
     if proc.returncode != 0:
-        return {"status": "error", "action": "inject_audio",
+        return {"status": "error", "action": "inject_audio_via_paplay",
                 "file": str(host_wav), "container_path": str(container_path),
                 "exit_code": proc.returncode, "stderr": proc.stderr.strip(),
                 "duration_s": round(duration_s, 2)}
-    return {"status": "ok", "action": "inject_audio",
+    return {"status": "ok", "action": "inject_audio_via_paplay",
             "file": str(host_wav), "container_path": str(container_path),
             "duration_s": round(duration_s, 2)}
 
 
 def speak(text: str, voice: str | None = None, keep_file: bool = False) -> dict:
-    """Synthesise text with edge-tts and inject it into the virtual mic."""
+    """Synthesise text with edge-tts and inject it into the active call
+    via Web Audio API + RTCPeerConnection track replacement.
+    """
     if not text or not text.strip():
         return {"status": "error", "error": "empty text"}
     if len(text) > 1000:
@@ -274,15 +495,20 @@ def speak(text: str, voice: str | None = None, keep_file: bool = False) -> dict:
         return tts
 
     result = inject_audio(out_wav, keep_file=keep_file)
+    result["text"] = text
+    if voice:
+        result["voice"] = voice
+    result["tts"] = tts
 
-    # Clean up the intermediate MP3 (the WAV is also deleted by
-    # inject_audio when keep_file is False; the MP3 is always removed
-    # since the user only asked for the audio to play, not the file).
+    # Clean up the intermediate MP3 (the WAV is cleaned up by
+    # inject_audio when keep_file is False).
     mp3 = out_wav.with_suffix(".mp3")
     try:
         mp3.unlink()
     except OSError:
         pass
+
+    return result
     result["text"] = text
     if voice:
         result["voice"] = voice
@@ -311,10 +537,16 @@ def main() -> None:
 
     # New: virtual-mic injection
     p.add_argument("--speak", metavar="TEXT",
-                   help="Synthesise TEXT with edge-tts and play it through the "
-                        "container's virtual mic (one-shot, no Chromium restart)")
+                   help="Synthesise TEXT with edge-tts and inject it into the "
+                        "active call via Web Audio API (one-shot, no Chromium restart)")
     p.add_argument("--inject-audio", metavar="FILE",
-                   help="Play an existing WAV file through the virtual mic (one-shot)")
+                   help="Inject an existing WAV file into the active call via "
+                        "Web Audio API (one-shot)")
+    p.add_argument("--inject-via-paplay", metavar="FILE",
+                   help="LEGACY: play a WAV through the container's virtual_mic "
+                        "sink via paplay. Only useful for testing the PulseAudio "
+                        "plumbing; doesn't work in headless Chromium because the "
+                        "fake mic is disabled.")
     p.add_argument("--keep-file", action="store_true",
                    help="Don't delete the generated TTS WAV after playback (debugging)")
     p.add_argument("--silent-call", action="store_true",
@@ -338,6 +570,11 @@ def main() -> None:
     if args.inject_audio is not None:
         print(json.dumps(inject_audio(Path(args.inject_audio),
                                       keep_file=args.keep_file), indent=2))
+        return
+
+    if args.inject_via_paplay is not None:
+        print(json.dumps(inject_audio_via_paplay(Path(args.inject_via_paplay),
+                                                 keep_file=args.keep_file), indent=2))
         return
 
     if args.generate_tone is not None:
