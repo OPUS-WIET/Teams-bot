@@ -87,19 +87,73 @@ if ! ip link show "$IFACE_OUTSIDE" >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Generate default fake media if missing.
+# 3. Set up PulseAudio virtual microphone.
+#    We create a null-sink named "virtual_mic" whose monitor source
+#    is what Chromium will see as a real microphone. Audio is injected
+#    into the sink via `paplay` (see tools/stream.py --speak / --inject-audio).
 # ---------------------------------------------------------------------------
-FAKE_AUDIO="${TEAMS_DATA_DIR:-/data}/fake-audio.wav"
-if [ ! -s "$FAKE_AUDIO" ]; then
-    log "generating default fake-audio.wav (5s silence)"
-    python3 - <<'PY' "$FAKE_AUDIO"
-import sys, wave
-path = sys.argv[1]
-with wave.open(path, "wb") as w:
-    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
-    w.writeframes(b"\x00\x00" * 16000 * 5)
-PY
-fi
+PULSE_PID=""
+
+write_pulse_config() {
+    mkdir -p /etc/pulse/daemon.conf.d /etc/pulse/default.pa.d
+
+    # Allow running PulseAudio as root (we are root in this container)
+    # and never exit on idle (no clients = idle in PA's view).
+    cat > /etc/pulse/daemon.conf.d/teams.conf <<'EOF'
+allow-root = yes
+exit-idle-time = -1
+enable-shm = false
+EOF
+
+    # Load the null-sink and set its monitor as the default source.
+    # This file is included by the system default.pa at startup.
+    cat > /etc/pulse/default.pa.d/teams-virtual-mic.pa <<'EOF'
+# Teams virtual microphone
+load-module module-null-sink sink_name=virtual_mic sink_properties=device.description="Teams_Virtual_Mic"
+set-default-source virtual_mic.monitor
+set-default-sink virtual_mic
+EOF
+}
+
+start_pulseaudio() {
+    write_pulse_config
+
+    log "starting pulseaudio (dummy mode, no /dev/snd)"
+    pulseaudio --daemonize --system=false --exit-idle-time=-1 --disable-shm \
+        > "$LOG_DIR/pulseaudio.stdout.log" 2> "$LOG_DIR/pulseaudio.stderr.log"
+    # pulseaudio --daemonize returns the PID via the parent process; capture it
+    # from the pidfile it writes when -D / --daemonize is used.
+    sleep 0.2
+    PULSE_PID=$(pgrep -f 'pulseaudio --daemonize' | head -1 || true)
+    if [ -z "$PULSE_PID" ]; then
+        PULSE_PID=$(pgrep -x pulseaudio | head -1 || true)
+    fi
+    log "pulseaudio pid ${PULSE_PID:-unknown}"
+
+    # Wait for the daemon to be ready (max 10s).
+    for i in $(seq 1 20); do
+        if pactl info >/dev/null 2>&1; then
+            log "pulseaudio ready after ${i} attempts"
+            break
+        fi
+        sleep 0.5
+    done
+
+    if ! pactl info >/dev/null 2>&1; then
+        log "ERROR: pulseaudio failed to start within 10s"
+        cat "$LOG_DIR/pulseaudio.stderr.log" 2>/dev/null || true
+        exit 1
+    fi
+
+    if ! pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -qx virtual_mic; then
+        log "ERROR: virtual_mic sink not found"
+        pactl list short sinks 2>/dev/null || true
+        exit 1
+    fi
+    log "virtual_mic sink ready; default-source=$(pactl get-default-source 2>/dev/null || echo 'unknown')"
+}
+
+start_pulseaudio
 
 # ---------------------------------------------------------------------------
 # 4. Chromium launch command. Runs in the main network namespace.
@@ -124,9 +178,11 @@ CHROMIUM_CMD=(
     # gets "Connection reset by peer".
     --remote-allow-origins=*
     --user-data-dir="$PROFILE_DIR"
+    # Auto-accept getUserMedia permission dialogs. We use a real
+    # virtual microphone (see PulseAudio setup above) instead of the
+    # fake-device/file-capture combo, so that audio can be injected
+    # mid-call without restarting Chromium.
     --use-fake-ui-for-media-stream
-    --use-fake-device-for-media-stream
-    --use-file-for-fake-audio-capture="$FAKE_AUDIO"
     --autoplay-policy=no-user-gesture-required
     about:blank
 )
@@ -142,6 +198,10 @@ cleanup() {
     [ -n "$CHROMIUM_PID" ]   && kill "$CHROMIUM_PID"   2>/dev/null || true
     [ -n "$FORWARDER_PID" ]  && kill "$FORWARDER_PID"  2>/dev/null || true
     [ -n "$TSHARK_PID" ]     && kill "$TSHARK_PID"     2>/dev/null || true
+    [ -n "$PULSE_PID" ]      && kill "$PULSE_PID"      2>/dev/null || true
+    # Belt-and-braces: if we lost PULSE_PID for any reason, kill any
+    # remaining pulseaudio processes we started.
+    pkill -f 'pulseaudio --daemonize' 2>/dev/null || true
     exit 0
 }
 trap cleanup SIGTERM SIGINT

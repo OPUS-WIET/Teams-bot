@@ -29,6 +29,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         sudo \
+        pulseaudio \
+        pulseaudio-utils \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /root/.cache/ms-playwright
 
