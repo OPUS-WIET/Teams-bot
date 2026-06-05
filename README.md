@@ -17,7 +17,8 @@ inside a single Docker container.
 │                                                              │
 │  ┌─ main netns ─────────────┐    ┌─ teams-ns netns ─────┐  │
 │  │  tools, tshark           │◄──►│  chromium (headless) │  │
-│  │  veth0-host (capture)    │ veth│  CDP :9222, fake A/V │  │
+│  │  veth0-host (capture)    │ veth│  CDP :9222, virtual  │  │
+│  │  pulseaudio (virtual_mic)│    │  mic, TTS injection  │  │
 │  └──────────────────────────┘    └──────────────────────┘  │
 │                                                              │
 │  entrypoint.sh supervises both                               │
@@ -30,7 +31,7 @@ inside a single Docker container.
 |---|---|
 | Host-side `install.sh` for many distros | Single Dockerfile, one base image |
 | Network namespace created on the **host** | Netns + veth pair created **inside the container** |
-| `v4l2loopback` + PulseAudio for fake A/V | Chromium's built-in `--use-fake-{ui,device}-for-media-stream` |
+| `v4l2loopback` + PulseAudio for fake A/V | PulseAudio null-sink "virtual_mic" + Chromium's real audio device path (audio can be injected mid-call via `paplay`) |
 | `pynput` (X11) for input | Playwright CDP `Input.dispatch*` |
 | `mss` + `Xlib` + `xdotool` for capture | Playwright `Page.screenshot` |
 | `tool browser` relaunched a Chromium each call | One long-running Chromium, tools `connect_over_cdp` |
@@ -96,7 +97,7 @@ running browser via CDP.
 | `tool net` | Start / stop / status tshark capture on the veth |
 | `tool contacts` | List / find / validate the contacts allowlist |
 | `tool login` | Drive the Teams login flow (env-based creds) |
-| `tool stream` | Generate fake audio (tone / TTS) and video files |
+| `tool stream` | Generate audio (tone / TTS) and video files; `--speak` / `--inject-audio` plays TTS or WAV into the virtual mic |
 | `tool audit` | Write to / read from the JSONL audit log |
 
 Standard viewport: **1920×1080** — fixed by the browser launch flags.

@@ -1,77 +1,133 @@
 ---
 name: av-virtual-devices
-description: "Sets up and manages the virtual camera (/dev/video10 via v4l2loopback) and a virtual microphone (PulseAudio or PipeWire pipe-source). Stream any video/audio file or TTS into a Teams call. Run setup once per boot."
+description: "Speaks text (TTS) or plays a WAV file into the running Teams call via the container's PulseAudio virtual microphone. The browser uses a PulseAudio null-sink as its real microphone source; injecting audio writes to that sink so the other party hears it without restarting Chromium. Load this skill when the user asks to speak in a call, send a voice message, announce something, or play audio into the mic."
 ---
 
-# AV Virtual Devices
+# AV Virtual Devices (PulseAudio virtual mic)
 
-## Setup (one-time after boot)
+## Architecture
 
-Run as root:
+```
+┌──────────────────────────────────────────────────┐
+│  Container: pulseaudio daemon (dummy mode)       │
+│  ┌────────────────────────────────────────────┐  │
+│  │ null-sink "virtual_mic" (default sink)     │  │
+│  │   ▲ monitor source "virtual_mic.monitor"   │  │
+│  │   │     (default source = browser's mic)   │  │
+│  │   └────────────────────────────────────────┘  │
+│  └────────────────────────────────────────────┘  │
+└─────────────┬────────────────────────────────────┘
+              ▼
+        Chromium (no --use-fake-device-for-media-stream)
+        getUserMedia() picks up virtual_mic.monitor
+        WebRTC → remote party
+```
 
-    sudo bash setup/setup_virtual_devices.sh
+The container starts PulseAudio on boot (in `entrypoint.sh`); the
+null-sink `virtual_mic` and its monitor are created there. The
+browser uses real audio devices, so any audio written to
+`virtual_mic` is what the other party hears.
 
-This creates:
-- `/dev/video10` - virtual camera (v4l2loopback)
-- `teams_virtual_mic` - virtual microphone source
+## Verify the setup
 
-## Check device status
+    tool stream --silent-call
 
-    bash setup/check_av_devices.sh
+Returns a JSON dump of `pactl list short sinks` / `sources` and
+the default source/sink. Use this if the other party reports
+"no audio" — first sanity check.
 
-## Stream video to virtual camera
+Expected output:
 
-From a video file:
+    {
+      "status": "ok",
+      "virtual_mic_sink": true,
+      "virtual_mic_monitor": true,
+      "default_sink": "virtual_mic",
+      "default_source": "virtual_mic.monitor",
+      ...
+    }
 
-    tool stream --video input.mp4 --device /dev/video10
+## Speak text into the call (TTS, one-shot)
 
-From a static image (looped):
+    tool stream --speak "Hi, it's user 1 from here. Container test 123."
 
-    tool stream --image background.png --device /dev/video10 --loop
+Behind the scenes:
+1. `edge-tts` synthesises the text to an MP3 (in-memory then written to a temp file)
+2. `ffmpeg` converts the MP3 → 16 kHz mono PCM WAV
+3. `docker compose exec agent paplay --device=virtual_mic /data/<file>.wav`
+   plays the WAV into the null-sink
+4. The temp MP3 + WAV are deleted after playback
+5. The browser's WebRTC stream picks it up; remote party hears the message once
+6. **No Chromium restart, no call drop**
 
-Stop streaming:
+Useful flags:
+- `--voice en-US-JennyNeural` (default; other voices: `en-US-GuyNeural`, `en-GB-RyanNeural`, etc.)
+- `--keep-file` (debugging: don't delete the temp WAV)
 
-    tool stream --stop --device /dev/video10
+## Play an existing WAV file
 
-## Inject audio into virtual microphone
+    tool stream --inject-audio /path/to/file.wav
 
-From an audio file:
+The file must be readable inside the container, so it must live
+under `TEAMS_DATA_DIR` (default: `./data/`). Absolute paths
+outside that directory are NOT visible to the container (only
+`/data/` is bind-mounted). The audio plays once into the virtual
+mic, then `paplay` exits.
 
-    tool stream --audio message.wav --mic teams_virtual_mic
+## How "one-shot" works (why it doesn't loop)
 
-From TTS (text-to-speech):
+`paplay` is a regular PulseAudio client. It opens the WAV,
+streams its samples to the sink, and exits when EOF is reached.
+After `paplay` exits, no client is writing to the sink, so the
+monitor source produces silence. The browser's getUserMedia
+sees silence and transmits silence. The remote party hears
+nothing until the next `--speak` / `--inject-audio` call.
 
-    tool stream --tts "Good morning, I have a question" --mic teams_virtual_mic
+This is fundamentally different from the previous
+`--use-file-for-fake-audio-capture` mechanism, which **cached
+the file in memory at startup and looped it forever** (see
+`media/audio/simple_sources.cc` in Chromium source — the file is
+read into a `base::HeapArray<uint8_t>` and never re-read).
 
-## Setup virtual microphone
+## Multiple TTS in a row (no restart between)
 
-    tool stream --setup-mic
+    tool stream --speak "First message"
+    sleep 1
+    tool stream --speak "Second message"
 
-Detects audio system (PulseAudio or PipeWire) automatically.
+Each invocation is independent. The first call's `paplay` exits,
+silence returns, then the second call's `paplay` plays. No
+glitches, no overlap, no Chromium restart.
 
-## Select devices in Teams
+## What you CANNOT do (limitations of paplay)
 
-Navigate to Teams Settings → Devices and select:
-- Camera:     (v4l2loopback device)
-- Microphone: teams_virtual_mic
+- **Stop mid-playback**: `paplay` plays the file to the end. To
+  interrupt, you'd need to send SIGTERM to the paplay process
+  inside the container (`docker exec agent pkill paplay`).
+- **Real-time mixing**: simple layered audio (e.g., background
+  music + TTS at the same time) requires using `parec` /
+  `pacat` or a Python `pulsectl` script — not implemented here.
+- **Voice-only audio from the host microphone**: there's no
+  host mic. TTS / file injection is the only audio source.
 
-## Audio system detection
+## How the setup was built (one-time, in `entrypoint.sh`)
 
-The tool detects automatically:
-- PulseAudio: uses module-null-sink
-- PipeWire: uses pw-cli to create null-sink
+    pulseaudio --daemonize --system=false --exit-idle-time=-1 --disable-shm
+    # /etc/pulse/daemon.conf.d/teams.conf: allow-root = yes, exit-idle-time = -1
+    # /etc/pulse/default.pa.d/teams-virtual-mic.pa:
+    #   load-module module-null-sink sink_name=virtual_mic ...
+    #   set-default-source virtual_mic.monitor
+    #   set-default-sink virtual_mic
 
-Both expose identical interface.
+Chromium is launched without `--use-fake-device-for-media-stream`
+and without `--use-file-for-fake-audio-capture=...`, so it uses
+real devices. The monitor of `virtual_mic` is the default source
+in PulseAudio, so Chromium picks it up automatically.
 
-## Distribution packages
+## Audit
 
-- Debian/Ubuntu: apt install v4l2loopback-dkms pulseaudio-utils
-- Fedora/RHEL:   dnf install v4l2loopback pulseaudio-utils
-- Arch Linux:    pacman -S v4l2loopback-dkms pulseaudio-utils
-- openSUSE:      zypper install v4l2loopback-kmp pulseaudio-utils
-
-Requires: ffmpeg and sox.
-
-## Audit Log
-
-    tool audit --tool stream --params '{"action": "start_video", "source": "input.mp4"}'
+`tool stream --speak` and `--inject-audio` don't currently write
+to `logs/audit.jsonl` themselves (the host-side wrapper just
+shells out to `docker compose exec`). For audit purposes, the
+TTS text and duration are in the JSON returned on stdout; the
+host can pipe that into `tool audit` if needed.

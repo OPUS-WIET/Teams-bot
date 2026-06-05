@@ -18,3 +18,10 @@ contacts:
     allowed_actions:
       - call
       - message
+
+  - name: User2 Surname
+    teams_display_name: User2 Surname
+    notes: pending contact request accepted 2026-06-05
+    allowed_actions:
+      - call
+      - message
