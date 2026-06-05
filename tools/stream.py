@@ -181,6 +181,90 @@ def list_media() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Remote-audio capture: inject __teamsStreamRemote into the page
+# ---------------------------------------------------------------------------
+
+def _detect_host_ip() -> str:
+    """Return the host IP that the container can reach for the WebSocket
+    listener. Tries ``host.docker.internal`` first, then asks the
+    container for its default gateway."""
+    candidates = ["host.docker.internal"]
+    try:
+        gw_proc = _docker_compose_exec(
+            ["ip", "route", "show", "default"], timeout=5,
+        )
+        if gw_proc.returncode == 0:
+            # `default via 172.27.0.1 dev eth0` -> 172.27.0.1
+            for tok in gw_proc.stdout.split():
+                if tok.count(".") == 3:
+                    candidates.append(tok)
+                    break
+    except Exception:
+        pass
+    return candidates[1] if len(candidates) > 1 else candidates[0]
+
+
+def start_remote_capture(ws_port: int = 9224, host_ip: str | None = None) -> dict:
+    """Connect to the browser and install the remote-audio capture JS
+    (``__teamsStreamRemote(wsUrl)``). The page then streams 16 kHz
+    mono Int16 PCM over WebSocket to the listener on the host.
+    """
+    if host_ip is None:
+        host_ip = _detect_host_ip()
+    ws_url = f"ws://{host_ip}:{ws_port}"
+
+    try:
+        with _connect_browser() as (_, _browser, ctx, page):
+            ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
+            page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
+            result = page.evaluate(
+                "async (url) => await window.__teamsStreamRemote(url)",
+                ws_url,
+            )
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "action": "start_remote_capture",
+                "ws_url": ws_url, "error": f"CDP/playwright: {e}"}
+
+    if not result.get("ok"):
+        return {"status": "error", "action": "start_remote_capture",
+                "ws_url": ws_url, "js_error": result.get("error"),
+                "peer_connections": result.get("peer_connections")}
+
+    return {"status": "ok", "action": "start_remote_capture",
+            "ws_url": ws_url, "listeners": result.get("listeners"),
+            "peer_connections": result.get("peer_connections")}
+
+
+def stop_remote_capture() -> dict:
+    """Stop the remote-audio capture and close the WebSocket."""
+    try:
+        with _connect_browser() as (_, _browser, ctx, page):
+            ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
+            page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
+            result = page.evaluate("() => (window.__teamsRemoteStreamStop ? "
+                                   "window.__teamsRemoteStreamStop() : null)")
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "action": "stop_remote_capture",
+                "error": f"CDP/playwright: {e}"}
+    return {"status": "ok", "action": "stop_remote_capture"}
+
+
+def remote_capture_status() -> dict:
+    """Check whether remote capture is currently active in the page."""
+    try:
+        with _connect_browser() as (_, _browser, ctx, page):
+            ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
+            page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
+            status = page.evaluate(
+                "() => (window.__teamsRemoteStreamStatus ? "
+                "window.__teamsRemoteStreamStatus() : {taps: 0, ws_state: 3})"
+            )
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "error": f"CDP/playwright: {e}"}
+    return {"status": "ok", "action": "remote_capture_status", **status}
+
+
+# ---------------------------------------------------------------------------
 # Audio injection (PulseAudio virtual microphone)
 # ---------------------------------------------------------------------------
 
@@ -370,6 +454,112 @@ AUDIO_INJECTOR_INIT_SCRIPT = r"""
             senders_replaced: replaced,
         };
     };
+
+    // ------------------------------------------------------------------
+    // Remote-audio capture: tap every audio RECEIVER on every captured
+    // RTCPeerConnection, decode to 16 kHz mono Int16 PCM, and ship
+    // the samples out over a WebSocket. The host runs VAD + Vosk on
+    // the stream and writes transcripts to data/transcripts/.
+    //
+    // Returns { ok, listeners, peer_connections } where listeners is
+    // the number of audio taps that were set up.
+    // ------------------------------------------------------------------
+    window.__teamsStreamRemote = function (wsUrl) {
+        if (!window.__teamsPeerConnections || window.__teamsPeerConnections.length === 0) {
+            return { ok: false, error: "no peer connections captured yet" };
+        }
+
+        let ws;
+        try {
+            ws = new WebSocket(wsUrl);
+        } catch (e) {
+            return { ok: false, error: "WebSocket ctor failed: " + e.message };
+        }
+
+        // Stop the existing stream if any (so re-injection is safe).
+        if (window.__teamsRemoteStreamStop) {
+            try { window.__teamsRemoteStreamStop(); } catch (_) {}
+        }
+
+        const taps = [];   // { source, processor, ctx }
+        const ready = new Promise((resolve, reject) => {
+            ws.onopen = resolve;
+            ws.onerror = (e) => reject(new Error("WebSocket error: " + (e.message || "unknown")));
+        });
+
+        // We do NOT await ready() here — set up the audio taps first
+        // so we don't miss the first chunks. The taps will start
+        // dropping messages until the socket is open, but the caller
+        // can call __teamsStreamRemoteStatus() to check the state.
+
+        for (const pc of window.__teamsPeerConnections) {
+            if (pc.connectionState === "closed" || pc.connectionState === "failed") continue;
+            try {
+                for (const receiver of pc.getReceivers()) {
+                    if (!receiver.track || receiver.track.kind !== "audio") continue;
+                    if (receiver.track.muted) continue;
+                    if (receiver.track.readyState !== "live") continue;
+
+                    const stream = new MediaStream([receiver.track]);
+                    const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+                    const source = ctx.createMediaStreamSource(stream);
+                    const processor = ctx.createScriptProcessor(4096, 1, 1);
+                    source.connect(processor);
+                    // Deliberately do NOT connect to ctx.destination:
+                    // we just want to observe the stream, not play it.
+
+                    processor.onaudioprocess = (e) => {
+                        if (ws.readyState !== 1) return;   // 1 == OPEN
+                        const f32 = e.inputBuffer.getChannelData(0);
+                        // Float32 -> Int16 PCM (16 kHz mono)
+                        const i16 = new Int16Array(f32.length);
+                        for (let i = 0; i < f32.length; i++) {
+                            const s = Math.max(-1, Math.min(1, f32[i]));
+                            i16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+                        }
+                        const u8 = new Uint8Array(i16.buffer);
+                        // base64-encode
+                        let bin = "";
+                        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+                        const b64 = btoa(bin);
+
+                        try {
+                            ws.send(JSON.stringify({
+                                t: Date.now(),
+                                track_id: receiver.track.id,
+                                pcm: b64,
+                            }));
+                        } catch (e) { /* socket might be closing */ }
+                    };
+
+                    taps.push({ source, processor, ctx });
+                }
+            } catch (e) { /* ignore this peer connection */ }
+        }
+
+        window.__teamsRemoteStreamStop = function () {
+            for (const { source, processor, ctx } of taps) {
+                try { processor.disconnect(); } catch (_) {}
+                try { source.disconnect(); } catch (_) {}
+                try { ctx.close(); } catch (_) {}
+            }
+            try { ws.close(); } catch (_) {}
+            taps.length = 0;
+        };
+        window.__teamsRemoteStreamStatus = function () {
+            return {
+                taps: taps.length,
+                ws_state: ws.readyState,   // 0=CONNECTING 1=OPEN 2=CLOSING 3=CLOSED
+                peer_connections: window.__teamsPeerConnections.length,
+            };
+        };
+
+        return {
+            ok: true,
+            listeners: taps.length,
+            peer_connections: window.__teamsPeerConnections.length,
+        };
+    };
 })();
 """
 
@@ -552,6 +742,20 @@ def main() -> None:
     p.add_argument("--silent-call", action="store_true",
                    help="Verify the virtual mic is set up (pactl info) and return")
 
+    # Remote-audio capture (for the listener pipeline)
+    p.add_argument("--capture-remote", action="store_true",
+                   help="Inject __teamsStreamRemote(wsUrl) into the Teams page "
+                        "so the listener (running on the host) can receive "
+                        "the remote party's audio")
+    p.add_argument("--stop-capture-remote", action="store_true",
+                   help="Stop the remote-audio capture (close the WebSocket)")
+    p.add_argument("--capture-remote-status", action="store_true",
+                   help="Show whether remote capture is active in the page")
+    p.add_argument("--capture-host", default=None,
+                   help="Override the host IP for the remote-capture WebSocket")
+    p.add_argument("--capture-port", type=int, default=9224,
+                   help="Port for the remote-capture WebSocket (default: 9224)")
+
     args = p.parse_args()
 
     if args.list:
@@ -560,6 +764,19 @@ def main() -> None:
 
     if args.silent_call:
         print(json.dumps(verify_silent_call(), indent=2))
+        return
+
+    if args.capture_remote:
+        print(json.dumps(start_remote_capture(
+            ws_port=args.capture_port, host_ip=args.capture_host), indent=2))
+        return
+
+    if args.stop_capture_remote:
+        print(json.dumps(stop_remote_capture(), indent=2))
+        return
+
+    if args.capture_remote_status:
+        print(json.dumps(remote_capture_status(), indent=2))
         return
 
     if args.speak is not None:

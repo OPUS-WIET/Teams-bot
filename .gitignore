@@ -28,6 +28,11 @@ data/fake-audio.wav
 data/*.wav
 data/*.y4m
 data/*.mp3
+# Vosk models (downloaded by `tool listener --setup`, ~128MB+ each)
+data/vosk-models/
+# Listener / transcripts runtime
+data/listener.pid
+data/transcripts/
 
 # --- Captures and logs ---
 # Screenshots may contain user-visible private data

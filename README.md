@@ -104,7 +104,9 @@ running browser via CDP.
 | `tool net` | Start / stop / status tshark capture on the veth |
 | `tool contacts` | List / find / validate the contacts allowlist |
 | `tool login` | Drive the Teams login flow (env-based creds) |
-| `tool stream` | Generate audio (tone / TTS) and video files; `--speak` / `--inject-audio` injects TTS or WAV into the active call via Web Audio API |
+| `tool stream` | Generate audio (tone / TTS) and video files; `--speak` / `--inject-audio` injects TTS or WAV into the active call via Web Audio API; `--capture-remote` taps the remote party's audio for transcription |
+| `tool listener` | Long-running daemon: receive 16 kHz PCM over WebSocket, run VAD (webrtcvad), transcribe speech segments with Vosk, write to `data/transcripts/` |
+| `tool transcribe` | Read transcript files dropped in `data/transcripts/` (`--get-latest`, `--list`, `--follow`) |
 | `tool audit` | Write to / read from the JSONL audit log |
 
 Standard viewport: **1920×1080** — fixed by the browser launch flags.

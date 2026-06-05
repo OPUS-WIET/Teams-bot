@@ -135,42 +135,52 @@ will inject a periodic prompt to re-run this loop.
 
 ## How the transcription is expected to be wired up
 
-The user runs something like:
+The full pipeline is provided by `tool listener`:
+
+1. **Run once**: `tool listener --setup` (downloads the Vosk model, ~128MB)
+2. **Start the listener** (in a separate terminal or backgrounded):
+   ```bash
+   tool listener --start
+   ```
+   This starts a WebSocket server on `ws://0.0.0.0:9224` that
+   receives 16 kHz mono Int16 PCM from the page, runs VAD
+   (webrtcvad), and transcribes speech segments with Vosk into
+   `data/transcripts/transcript-<timestamp>.txt`.
+3. **Inject the capture JS** in the Teams page:
+   ```bash
+   tool stream --capture-remote
+   ```
+   This calls `__teamsStreamRemote(wsUrl)` in the page, which
+   taps every audio receiver on every captured `RTCPeerConnection`
+   and streams the audio to the listener.
+4. **Talk to the other party**. When they speak, VAD detects it,
+   Vosk transcribes it, a file appears in `data/transcripts/`.
+5. **You (the LLM)** periodically run `tool transcribe --get-latest`
+   and respond via `tool stream --speak "..."`.
+
+### Important: the controller must be installed before the call
+
+The page-side controller (`__teamsStreamRemote`) is installed
+either via `add_init_script` (for future page loads) or via
+`page.evaluate` (for the current page). The override of
+`window.RTCPeerConnection` only catches peer connections that are
+created AFTER the override is in place. **If the Teams page was
+already in a call when the controller was installed, the existing
+peer connections are not captured** and the capture will find 0
+listeners.
+
+**Fix**: reload the Teams page (this drops the call) so the
+controller is installed fresh. Then re-join the call. The new peer
+connections will be captured.
+
+In the chat, I should tell the user this if `tool stream --capture-remote`
+returns `"listeners": 0` even though they're in a call.
+
+### Other useful commands
 
 ```bash
-# Pseudocode — actual implementation is the user's choice
-while true; do
-    # 1. Capture remote audio from the page (somehow)
-    audio = capture_remote_audio()
-    # 2. Transcribe
-    text = whisper_transcribe(audio)
-    # 3. Write to the directory
-    ts = date +%Y%m%d-%H%M%S
-    echo "$text" > data/transcripts/transcript-$ts.txt
-    # 4. Wait a bit
-    sleep 1
-done
+tool listener --status           # is the listener running?
+tool listener --stop             # stop it
+tool stream --capture-remote-status    # how many taps are active?
+tool stream --stop-capture-remote      # close the WebSocket from the page
 ```
-
-How to get `capture_remote_audio()` to work is the user's problem.
-Common approaches (any of these are fine):
-
-1. **Inject a JS hook into the Teams page** that taps into the
-   WebRTC receivers and streams audio to the host (we already have
-   the JS infrastructure for this — see the
-   `av-virtual-devices` skill).
-2. **Use `parec` to capture from a PulseAudio source** (only works
-   if Chromium's audio output is actually routed through PulseAudio,
-   which it isn't in headless mode — so this doesn't work for us).
-3. **Use a virtual audio loopback** at the OS level (requires
-   `snd-aloop` kernel module; we don't have it).
-4. **Use the host's actual audio input** (would require the host
-   to be playing the remote audio through speakers, which is the
-   "I have a real machine and Teams is open in a real browser"
-   scenario — not our case).
-
-For our container, **option 1 (JS hook) is the only viable one**.
-The user can extend the existing `AUDIO_INJECTOR_INIT_SCRIPT` in
-`tools/stream.py` to also expose a `__teamsStreamRemote(wsUrl)`
-function that sends remote audio over WebSocket to a local Whisper
-process.
