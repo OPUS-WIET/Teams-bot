@@ -185,29 +185,23 @@ def list_media() -> dict:
 # ---------------------------------------------------------------------------
 
 def _detect_host_ip() -> str:
-    """Return the host IP that the container can reach for the WebSocket
-    listener. Tries ``host.docker.internal`` first, then asks the
-    container for its default gateway."""
-    candidates = ["host.docker.internal"]
-    try:
-        gw_proc = _docker_compose_exec(
-            ["ip", "route", "show", "default"], timeout=5,
-        )
-        if gw_proc.returncode == 0:
-            # `default via 172.27.0.1 dev eth0` -> 172.27.0.1
-            for tok in gw_proc.stdout.split():
-                if tok.count(".") == 3:
-                    candidates.append(tok)
-                    break
-    except Exception:
-        pass
-    return candidates[1] if len(candidates) > 1 else candidates[0]
+    """Return the host address for the WebSocket listener.
+
+    The listener is expected to run INSIDE the container (because an
+    HTTPS page cannot open a ``ws://`` connection to any host other
+    than ``localhost`` / ``127.0.0.1`` due to mixed-content rules).
+    So the default is ``localhost``. Override with ``--capture-host``
+    if the listener is running elsewhere.
+    """
+    return "localhost"
 
 
 def start_remote_capture(ws_port: int = 9224, host_ip: str | None = None) -> dict:
     """Connect to the browser and install the remote-audio capture JS
     (``__teamsStreamRemote(wsUrl)``). The page then streams 16 kHz
-    mono Int16 PCM over WebSocket to the listener on the host.
+    mono Int16 PCM over WebSocket to the listener (which must be
+    running inside the container on ``localhost:9224`` for the
+    HTTPS page to be allowed to connect).
     """
     if host_ip is None:
         host_ip = _detect_host_ip()

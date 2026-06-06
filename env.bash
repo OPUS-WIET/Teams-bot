@@ -14,9 +14,9 @@ export TEAMS_NETNS="${TEAMS_NETNS:-teams-ns}"
 export TEAMS_IFACE="${TEAMS_IFACE:-veth0-host}"
 
 # CDP endpoint of the running browser.
-# In Docker:   http://10.200.200.2:9222  (browser listens on the inside IP of veth0-teams)
+# In Docker:   http://localhost:9222  (port published by docker compose)
 # In dev:      http://localhost:9222      (chromium started locally with --remote-debugging-port)
-export CDP_URL="${CDP_URL:-http://10.200.200.2:9222}"
+export CDP_URL="${CDP_URL:-http://localhost:9222}"
 
 # Standard viewport — fixed by the browser launch flags.
 export BROWSER_VIEWPORT_WIDTH="${BROWSER_VIEWPORT_WIDTH:-1920}"

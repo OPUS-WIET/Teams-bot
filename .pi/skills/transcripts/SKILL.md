@@ -1,186 +1,244 @@
 ---
 name: transcripts
-description: "Read text files dropped by an external transcription process and respond via --speak. The standard 'observe what the other party said, decide, speak' loop applied to transcribed conversation. Load this skill when the user asks to engage with an active Teams call conversationally, watch for transcriptions, listen to the other party, or similar."
+description: "Run a continuous listen-then-respond loop against an active Teams call. Uses the container's PulseAudio `parec` to capture the call audio, Vosk to transcribe, and `tool stream --speak` to reply. Load this skill whenever the user asks to engage with an active Teams call conversationally, watch for transcriptions, listen to the other party, hold a conversation, etc."
 ---
 
-# Transcripts → Response
+# Conversational call loop — listen, read, reply
 
-## The directory
+The user wants the agent to talk to someone in a real Teams call. The
+agent listens to the call audio, transcribes it locally, and replies
+with TTS. The remote party hears the agent's TTS through the normal
+WebRTC audio path.
 
-```
-data/transcripts/
-```
-
-Bind-mounted at `/data/transcripts/` inside the container. An
-external process (e.g., a Whisper-based transcriber) drops plain
-text files here. Each filename is:
+## TL;DR — the working pipeline
 
 ```
-transcript-YYYYMMDD-HHMMSS.txt
+                    ┌─────────────────────────────────────┐
+   remote party ──► │  Chromium (headless)                │
+   (their mic)      │    WebRTC ──► audio receiver track  │
+                    │             │                       │
+                    │             ▼                       │
+                    │  Chromium's audio service ──►       │
+                    │  PulseAudio virtual_mic sink        │
+                    │             │                       │
+                    │             ▼ monitor source        │
+                    │  parec (16 kHz mono PCM)            │
+                    │             │                       │
+                    │             ▼                       │
+                    │  listener.py _system_capture        │
+                    │    webrtcvad → Vosk                  │
+                    │             │                       │
+                    │             ▼ writes                │
+                    │  data/transcripts/transcript-*.txt  │
+                    │             ▲                       │
+                    │             │ poll (mtime)          │
+                    │             │                       │
+                    │  Pi (LLM) ──┘                       │
+                    │    reads text                       │
+                    │    reasons about reply              │
+                    │             │                       │
+                    │             ▼                       │
+                    │  tool stream --speak "reply"        │
+                    │    edge-tts → WAV → base64           │
+                    │    window.__teamsSpeak(b64)         │
+                    │    replaceTrack on WebRTC senders   │
+                    └─────────────┬───────────────────────┘
+                                  ▼
+                            remote party hears reply
 ```
 
-The YYYYMMDD-HHMMSS prefix is lexicographically sortable, so
-"latest" = "highest sort order". File content is the transcribed
-text of what the remote party just said, plain UTF-8.
+## ⚠️ Two paths exist; only ONE works
 
-Examples:
+There are two code paths in the project for capturing remote audio:
 
-```
-data/transcripts/transcript-20260605-143000.txt    ← older
-data/transcripts/transcript-20260605-143105.txt    ← newer
-data/transcripts/transcript-20260605-143210.txt    ← latest
-```
+1. **`__teamsStreamRemote(wsUrl)`** — page-side Web Audio tap on the
+   receiver track, sending PCM over a WebSocket to `tool listener --start`.
+2. **`tool listener --capture-system --sink-monitor virtual_mic.monitor`**
+   — `parec` on the container's PulseAudio sink monitor, piped to Vosk.
 
-## The tool
+**Path 1 is BLOCKED by Teams' Content Security Policy.** The CSP
+only allows `ws://localhost:8097` and `wss://*.trouter.skype.com`
+in its `connect-src` directive. Any other `ws://` URL is rejected
+by the browser with:
+
+> Refused to connect to 'ws://localhost:9224/' because it violates
+> the Content Security Policy directive: "connect-src ... ws://localhost:8097
+> wss://*.trouter.skype.com ..."
+
+**Path 2 works.** Chromium's audio service renders the decoded remote
+audio TO the `virtual_mic` PulseAudio sink (sink 1, the only sink in
+the container). `parec` on `virtual_mic.monitor` reads that audio,
+Vosk transcribes it, and files appear in `data/transcripts/`.
+
+## How to set it up (one-time per session)
 
 ```bash
-tool transcribe --get-latest        # one-shot: return latest file content
-tool transcribe --list              # diagnostic: all files
-tool transcribe --follow --interval 2   # poll every 2s; print when latest changes
+# 1. From the host: verify the browser is in a call
+tool browser --check                         # CDP OK
+tool capture -o captures/call_state.png      # visual confirmation
+# (read the screenshot to see if a call is active; the call duration
+#  is shown as #call-duration-custom in the top-left)
+
+# 2. From the host: kick off system capture INSIDE the container.
+#    --sink-monitor virtual_mic.monitor is the key flag.
+docker exec -d teams-agent bash -c "
+  cd /app
+  nohup python3 tools/listener.py --capture-system \
+      --sink-monitor virtual_mic.monitor \
+      --vosk-model /data/vosk-models/vosk-model-en-us-0.22-lgraph \
+      --vad-mode 2 \
+    > /logs/system_capture_container.log 2>&1 &
+"
+
+# 3. Verify it's running and getting audio
+docker exec teams-agent ps aux | grep -E 'parec|listener' | grep -v grep
+# expect: 1 listener process + 1 parec process
+
+# 4. Sanity check: capture 2s of audio, check it has non-zero content
+docker exec teams-agent bash -c "
+  timeout 2 parec --device=virtual_mic.monitor --rate=16000 \
+      --channels=1 --format=s16le 2>/dev/null > /tmp/check.raw
+  python3 -c '
+import struct
+with open(\"/tmp/check.raw\",\"rb\") as f: data=f.read()
+n=len(data)//2; s=struct.unpack(\"<\"+\"h\"*n,data)
+print(f\"samples={n} peak={max(abs(x) for x in s)} rms={(sum(x*x for x in s)/n)**0.5:.1f}\")
+'
+"
+# expect: peak > 100, rms > 1 when remote party is speaking
 ```
 
-`--get-latest` is the LLM-loop step. It returns:
+## The listen → respond loop
 
-```json
-{
-  "status": "ok",
-  "file": "transcript-20260605-143105.txt",
-  "timestamp": "20260605-143105",
-  "text": "Hello, can you hear me? I have a question about the deployment.",
-  "size_bytes": 87,
-  "modified_iso": "2026-06-05T14:31:05Z"
-}
+```bash
+LAST_FILE=$(tool transcribe --get-latest 2>/dev/null | grep -oP '"file":\s*"\K[^"]+' | head -1)
+
+# 1. LISTEN
+for i in $(seq 1 90); do
+  sleep 2
+  RESULT=$(tool transcribe --get-latest 2>/dev/null)
+  FILE=$(echo "$RESULT" | grep -oP '"file":\s*"\K[^"]+' | head -1)
+  TEXT=$(echo "$RESULT" | grep -oP '"text":\s*"\K[^"]+' | head -1)
+  if [ -n "$FILE" ] && [ "$FILE" != "$LAST_FILE" ] && [ -n "$TEXT" ]; then
+    # 2. STOP the loop and READ the transcript
+    echo ">>> USER SAID: $TEXT"
+    break
+  fi
+done
+
+# 3. REASON about the text in your own context (no tool call).
+#    Decide on a real, contextual reply. Don't just say "got it".
+#    Match language. Keep it 1-3 sentences.
+
+# 4. ACT — speak the reply
+tool stream --speak "<your real reply>"
+
+# 5. After the TTS plays (~1-5 seconds), advance LAST_FILE to skip the
+#    TTS echo transcript that Vosk will produce, then go back to step 1.
+sleep 8
+LAST_FILE=$(tool transcribe --get-latest 2>/dev/null | grep -oP '"file":\s*"\K[^"]+' | head -1)
+# (back to step 1)
 ```
-
-If the directory is empty, `"file": null` and `"text": null` with a
-helpful message.
-
-## The loop (the "autonomous" part)
-
-The user has set up a process (outside this project) that:
-1. Captures the remote party's audio from the active Teams call
-2. Transcribes it (e.g., with `faster-whisper`)
-3. Writes the result to `data/transcripts/transcript-YYYYMMDD-HHMMSS.txt`
-
-When the user asks me to engage with the conversation
-("watch transcripts", "engage with the call", "respond to what
-they say"), I do this loop:
-
-```
-OBSERVE:  tool transcribe --get-latest
-REASON:   Is the file different from the last one I responded to?
-          If same → do nothing (silence).
-          If new → read the text, understand it, decide if a response is needed.
-ACT:      If a response is needed: tool stream --speak "<response>"
-          If no response is needed (the speaker was just chit-chatting,
-          or the message doesn't address me): stay silent.
-REMEMBER: Note the filename I just acted on (in the chat message I send
-          back to the user) so I don't re-respond to the same file
-          if I'm re-prompted.
-```
-
-The "every 2s" is a **polling frequency** — it refers to how often
-Pi (or whoever is driving me) should re-prompt me with this loop.
-I don't have an internal clock; I only act when the user (or a Pi
-loop) prompts me. The user has chosen "Version A" which means Pi
-will inject a periodic prompt to re-run this loop.
 
 ## Critical rules
 
-1. **Never re-respond to the same file.** If the latest file is the
-   one I already responded to in a previous turn, do nothing. This
-   prevents infinite loops where I'd just keep saying the same thing.
+1. **Never re-respond to the same file.** Compare filenames. If the
+   latest is unchanged from the one you already replied to, stay silent.
+   Otherwise you end up in an infinite "got it" loop.
+2. **THINK about the transcript text before responding.** Read it,
+   understand what was actually said, then formulate a contextual
+   reply. Don't reply with a generic acknowledgment.
+3. **Speak in the same language as the transcript.** English → English,
+   Polish → Polish.
+4. **Keep responses concise** (1–3 sentences). Long monologues feel
+   unnatural in a call.
+5. **Skip the TTS echo.** After `tool stream --speak`, Vosk will
+   transcribe the injected audio too (it plays through the same
+   monitor). Update `LAST_FILE` to that new file before resuming
+   the listen loop, or you'll respond to your own TTS.
+6. **Garbage transcripts are normal.** Vosk often returns "the" or
+   short noise fragments on silence. Don't reply to single-word
+   fragments unless they form a coherent utterance. If the new file's
+   text is just "the", "a", or similar, advance LAST_FILE and keep
+   listening.
+7. **Watch the call duration.** The remote party can hang up. If
+   `#call-duration-custom` disappears or `#hangup-button` is gone,
+   the call ended.
 
-2. **Speak in the same language as the transcript.** If the text is
-   in Polish, my response should be in Polish. If in English, English.
+## How `tool transcribe --get-latest` works
 
-3. **Keep responses concise** (1–3 sentences). TTS injection is fast
-   but not instantaneous; long monologues feel unnatural in a call.
+```bash
+tool transcribe --get-latest
+# → {
+#     "file": "transcript-20260606-065243.txt",
+#     "timestamp": "20260606-065243",
+#     "text": "the hello how are you the",
+#     "size_bytes": 26,
+#     "modified_iso": "2026-06-06T06:52:43Z"
+#   }
+```
 
-4. **Match the speaker's tone.** If they're casual, be casual. If
-   they ask a question, answer it. If they make a statement, you can
-   acknowledge briefly or stay silent.
+The tool sorts by **filesystem mtime** (not by filename) because the
+container writes files with UTC timestamps and the host runs in CEST
+(or another zone). Lexicographic sort on `YYYYMMDD-HHMMSS` would
+give wrong results when the two zones disagree — e.g. a file from
+06:47 UTC (08:47 CEST) sorts **before** a file from 08:31 CEST even
+though the latter is older. **Always trust `mtime` for ordering.**
 
-5. **Don't speak if the transcript is empty or nonsense.** The
-   transcriber might output garbage on silence or noise. If the text
-   is empty, whitespace only, or obviously malformed (e.g., single
-   character, repeated characters), stay silent.
+The container's listener writes files owned by `root` (because the
+listener runs as root inside the container). The bind mount makes
+them visible to the host user with `chmod 644`. You can `cat` them
+from the host shell.
 
-6. **Use the contact's name** if you know who they are. The user's
-   contacts are in `config/contacts.yaml`. The remote party in the
-   active call is in the chat panel — `tool map --scan` can find
-   their name.
+## Verifying the call is still alive
 
-7. **If the transcript contains a question, answer it.** If it
-   contains a request, fulfill it (within the limits of what you
-   can do via tools). If it's a greeting, greet back.
+```bash
+# Quick: get call duration
+tool map --selector '#call-duration-custom'
+# returns {x, y, box} for the timer; text is "MM:SS"
 
-## Failure modes
+# Programmatic: ask the page
+python3 -c "
+import sys; sys.path.insert(0, 'tools')
+from _cdp import connect
+with connect() as (pw, browser, ctx, page):
+    print(page.evaluate('() => document.getElementById(\"call-duration-custom\")?.textContent'))
+"
+```
 
-| Symptom | Likely cause | Action |
-|---|---|---|
-| `tool transcribe --get-latest` returns `file: null` | Directory empty; transcription not running | Inform the user; the transcription pipeline is out of scope for this skill |
-| Same file returned every time | The transcription process stopped, or is producing files with the same name | Check that the transcription script is running and writing new files |
-| Garbage text returned | Transcriber misheard (noise, crosstalk) | Stay silent or say "Sorry, could you repeat that?" |
-| Multiple files appearing in quick succession | Speaker said multiple things in a row | Process them in order; if they're all part of one utterance, treat them as a single response |
-| File appears with no text | Empty file dropped | Stay silent |
+If the timer is gone, the call ended. Inform the user and stop
+the loop.
 
 ## What I do NOT do
 
-- ❌ I do not run the transcription process itself.
-- ❌ I do not capture the audio from the call.
-- ❌ I do not delete or modify transcription files.
-- ❌ I do not maintain conversation history beyond what I see in the
-  latest file. Older files stay in the directory for debugging.
+- ❌ I do not start or kill the browser.
+- ❌ I do not start or kill the system-capture process casually —
+  only kick it off via `docker exec -d` once per session. If the
+  user wants to restart it, they can do so explicitly.
+- ❌ I do not delete transcript files (the user may want them for
+  debugging; the next `tool transcribe --get-latest` ignores the
+  older ones anyway because we track by mtime).
+- ❌ I do not edit the Vosk model or its files.
+- ❌ I do not rely on the WebSocket capture path (it's blocked by
+  CSP). I use the system-capture path exclusively.
 
-## How the transcription is expected to be wired up
+## Files / dirs
 
-The full pipeline is provided by `tool listener`:
+| Path | Purpose |
+|---|---|
+| `data/transcripts/` | Vosk output. Host: `./data/transcripts/`. Container: `/data/transcripts/`. |
+| `data/vosk-models/` | Vosk model files. Set up once via `tool listener --setup`. |
+| `logs/listener.log` | WebSocket listener (rarely used). |
+| `logs/system_capture_container.log` | System capture stderr/stdout (container). |
+| `captures/*.png` | Screenshots for the visual state of the call. |
 
-1. **Run once**: `tool listener --setup` (downloads the Vosk model, ~128MB)
-2. **Start the listener** (in a separate terminal or backgrounded):
-   ```bash
-   tool listener --start
-   ```
-   This starts a WebSocket server on `ws://0.0.0.0:9224` that
-   receives 16 kHz mono Int16 PCM from the page, runs VAD
-   (webrtcvad), and transcribes speech segments with Vosk into
-   `data/transcripts/transcript-<timestamp>.txt`.
-3. **Inject the capture JS** in the Teams page:
-   ```bash
-   tool stream --capture-remote
-   ```
-   This calls `__teamsStreamRemote(wsUrl)` in the page, which
-   taps every audio receiver on every captured `RTCPeerConnection`
-   and streams the audio to the listener.
-4. **Talk to the other party**. When they speak, VAD detects it,
-   Vosk transcribes it, a file appears in `data/transcripts/`.
-5. **You (the LLM)** periodically run `tool transcribe --get-latest`
-   and respond via `tool stream --speak "..."`.
-
-### Important: the controller must be installed before the call
-
-The page-side controller (`__teamsStreamRemote`) is installed
-either via `add_init_script` (for future page loads) or via
-`page.evaluate` (for the current page). The override of
-`window.RTCPeerConnection` only catches peer connections that are
-created AFTER the override is in place. **If the Teams page was
-already in a call when the controller was installed, the existing
-peer connections are not captured** and the capture will find 0
-listeners.
-
-**Fix**: reload the Teams page (this drops the call) so the
-controller is installed fresh. Then re-join the call. The new peer
-connections will be captured.
-
-In the chat, I should tell the user this if `tool stream --capture-remote`
-returns `"listeners": 0` even though they're in a call.
-
-### Other useful commands
+## Teardown
 
 ```bash
-tool listener --status           # is the listener running?
-tool listener --stop             # stop it
-tool stream --capture-remote-status    # how many taps are active?
-tool stream --stop-capture-remote      # close the WebSocket from the page
+# Stop system capture inside the container
+docker exec teams-agent bash -c "pkill -f 'listener.py --capture-system'; pkill -f parec"
+
+# Verify
+docker exec teams-agent ps aux | grep -E 'parec|listener' | grep -v grep
+# expect: no output
 ```

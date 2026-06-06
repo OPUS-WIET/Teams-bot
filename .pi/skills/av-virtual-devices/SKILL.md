@@ -166,6 +166,7 @@ glitches, no overlap, no Chromium restart, no mic state change.
 | `Duration_s ~ audio_duration_s + ~1s` | Normal; includes Chromium round-trip + AudioContext setup | None needed |
 | `getUserMedia` fails (only visible if you call it manually via `tool browser --evaluate`) | Page is `about:blank` or the fake-device flags were removed from `entrypoint.sh` | Navigate to Teams; if flags are missing, rebuild the image |
 | `--inject-via-paplay` does nothing in a call | Expected; headless Chromium doesn't see PulseAudio sources | Use `--speak` or `--inject-audio` instead |
+| `tool stream --capture-remote` always shows `taps: 0` even mid-call | Teams' CSP blocks `ws://` URLs other than `ws://localhost:8097` and the `wss://*.trouter.skype.com` family; the WebSocket to our listener (port 9224) is rejected | Don't use the WebSocket capture path. Use `parec` on `virtual_mic.monitor` via `tool listener --capture-system` (run inside the container) — see `.pi/skills/transcripts/SKILL.md` |
 
 ## How the setup was built (one-time, in `entrypoint.sh` + `tools/stream.py`)
 
@@ -180,8 +181,13 @@ container start (so the mic produces silence until the JS script
 replaces the track).
 
 It also starts PulseAudio in dummy mode and creates a `virtual_mic`
-null-sink — this is kept for `--silent-call` / `--inject-via-paplay`
-to verify, but is not on the in-call injection path.
+null-sink. This sink has a critical second role beyond testing:
+**Chromium's audio service renders the decoded remote-party audio
+to `virtual_mic`**, so `parec --device=virtual_mic.monitor` reads
+the call audio for transcription. See
+`.pi/skills/transcripts/SKILL.md` for the working capture path
+(system capture on `virtual_mic.monitor`, not the WebSocket path,
+which is blocked by Teams' CSP).
 
 **`tools/stream.py`** has the JS controller as a string constant
 (`AUDIO_INJECTOR_INIT_SCRIPT`). On every `--speak` / `--inject-audio`

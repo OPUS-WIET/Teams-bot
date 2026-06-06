@@ -284,6 +284,56 @@ class Transcriber:
 
 
 # ---------------------------------------------------------------------------
+# System-level capture: spawn `parec` and pipe its PCM to a Transcriber.
+# This is the fallback path when the page's WebSocket can't reach us
+# (e.g. due to mixed-content rules).
+# ---------------------------------------------------------------------------
+
+def _system_capture(model_path: Path, vad_mode: int,
+                    sink_monitor: str, rate: int) -> int:
+    """Spawn parec on the given sink monitor and stream its PCM to a
+    Transcriber. Runs in the foreground; Ctrl-C to stop.
+    """
+    import subprocess
+
+    # parec args: raw 16 kHz mono Int16 LE, the format Vosk / webrtcvad want
+    cmd = [
+        "parec",
+        f"--device={sink_monitor}",
+        f"--rate={rate}",
+        "--channels=1",
+        "--format=s16le",
+    ]
+    print(f"[listener] system capture: {' '.join(cmd)}", file=sys.stderr, flush=True)
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    transcriber = Transcriber(model_path, vad_mode=vad_mode)
+
+    try:
+        assert proc.stdout is not None
+        # Read in VAD-sized frames
+        while True:
+            frame = proc.stdout.read(VAD_FRAME_BYTES)
+            if not frame:
+                break
+            events = transcriber.feed(frame, time.time())
+            for ev in events:
+                print(json.dumps(ev, ensure_ascii=False), flush=True)
+    except KeyboardInterrupt:
+        print("[listener] interrupted, flushing...", file=sys.stderr, flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        for ev in transcriber.flush():
+            print(json.dumps(ev, ensure_ascii=False), flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # WebSocket server
 # ---------------------------------------------------------------------------
 
@@ -430,6 +480,13 @@ def main() -> None:
                    help="Show whether the listener is running")
     g.add_argument("--setup", action="store_true",
                    help="Download the default Vosk model (one-time)")
+    g.add_argument("--capture-system", action="store_true",
+                   help="Run in the foreground: spawn `parec` on virtual_speaker.monitor "
+                        "and stream its PCM to Vosk. Use this when the page-side "
+                        "WebSocket capture doesn't work (e.g. mixed-content blocks).")
+    p.add_argument("--sink-monitor", default="virtual_speaker.monitor",
+                   help="PulseAudio sink monitor to capture from "
+                        "(default: virtual_speaker.monitor)")
 
     p.add_argument("--host", default="0.0.0.0",
                    help="Host to bind the WebSocket server to (default: 0.0.0.0)")
@@ -476,6 +533,18 @@ def main() -> None:
         finally:
             loop.close()
         return
+
+    if args.capture_system:
+        # Foreground: spawn parec, pipe PCM to Transcriber.
+        model = find_vosk_model(args.vosk_model)
+        if model is None:
+            dl = download_vosk_model(args.vosk_model)
+            if dl.get("status") != "ok":
+                print(json.dumps(dl, indent=2))
+                return
+            model = Path(dl["path"])
+        sys.exit(_system_capture(model, args.vad_mode,
+                                 args.sink_monitor, SAMPLE_RATE))
 
     p.print_help()
 

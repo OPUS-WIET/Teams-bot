@@ -31,6 +31,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         sudo \
         pulseaudio \
         pulseaudio-utils \
+        gcc \
+        python3-dev \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /root/.cache/ms-playwright
 
@@ -47,7 +49,10 @@ RUN curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
 
 # Python deps first for better layer caching.
 COPY requirements.txt /app/requirements.txt
-RUN python3 -m pip install --no-cache-dir -r /app/requirements.txt
+# webrtcvad 2.0.x still imports the deprecated pkg_resources API, which
+# was removed in setuptools 81+. Pin <81.
+RUN python3 -m pip install --no-cache-dir --upgrade 'setuptools<81' && \
+    python3 -m pip install --no-cache-dir -r /app/requirements.txt
 
 # Project files.
 COPY env.bash            /app/env.bash

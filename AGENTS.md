@@ -17,9 +17,27 @@ Pi (the LLM — that's you)                    Chromium 131  (long-running)
   runs `tool <cmd>`                          forwarder: 0.0.0.0:9222
   reasons between calls                      tshark on eth0
        │                                            │
+       │                                    PulseAudio (in-container):
+       │                                      virtual_mic sink ← Chromium audio
+       │                                          │ monitor source
+       │                                          ▼
+       │                                    parec + Vosk (system capture)
+       │                                          │
+       │                                          ▼ writes
+       │                                    /data/transcripts/*.txt
+       │                                          ▲ bind mount
+       │  ./data/transcripts/  ◄─────────────────┘
+       │
        └─────── HTTP over localhost:9222 ────────────┘
                   (docker port forward)
 ```
+
+The veth pair / network namespace plan in the entrypoint is a
+best-effort fallback; in practice the kernel doesn't allow
+`unshare -n` under Docker's default seccomp profile. The container
+runs Chromium in its main netns, and `tshark` captures on the
+default-route interface (`eth0`). The CDP endpoint exposed to the
+host is `http://localhost:9222` (the published docker-compose port).
 
 ## Runtime model
 
@@ -89,7 +107,7 @@ Teams-bot/
    # → {"status":"ok","browser":"Chrome/131.0.6778.33",...}
    ```
 
-4. **Load the relevant skill.** For browser tasks, **always load `.pi/skills/browser-interaction/SKILL.md` first.** It contains the 4-step loop, the viewport contract, the DOM-first rules, a cookbook, and a complete worked example of logging into Teams.
+4. **Load the relevant skill.** For browser tasks, **always load `.pi/skills/browser-interaction/SKILL.md` first.** It contains the 4-step loop, the viewport contract, the DOM-first rules, a cookbook, and a complete worked example of logging into Teams. For audio capture/transcription in a call, load `.pi/skills/transcripts/SKILL.md` (the working `parec` + Vosk path; the WebSocket path is blocked by Teams' CSP).
 
 ## Hard rules (enforced by the tool layer)
 
@@ -127,10 +145,15 @@ tool net --status
 tool net --stop --session my_session
 tool contacts --list
 tool audit --event task_end --detail "..."
+tool stream --speak "Hello"             # TTS into the active call (if any)
+
+# Conversational call: listen to remote party and reply
+docker exec -d teams-agent bash -c 'cd /app && nohup python3 tools/listener.py --capture-system --sink-monitor virtual_mic.monitor --vosk-model /data/vosk-models/vosk-model-en-us-0.22-lgraph --vad-mode 2 > /logs/system_capture_container.log 2>&1 &'
+tool transcribe --get-latest            # read what was said
 
 # Inside the container
 /app/setup/setup_inside_container.sh status
-/app/setup/setup_inside_container.sh ping     # ping 1.1.1.1 from inside the netns (if set up)
+docker exec teams-agent ps aux | grep -E 'parec|listener'   # check capture is running
 ```
 
 ## When the user asks for browser work

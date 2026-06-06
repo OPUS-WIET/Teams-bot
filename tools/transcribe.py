@@ -20,7 +20,9 @@ Commands:
   --list                   List all files in the directory, oldest
                            first. Diagnostic.
 
-No "mark read" semantics — the latest file is the latest file.
+No "mark read" semantics — the latest file is the latest file
+(by filesystem mtime, not by filename, so transcripts written by
+processes in different timezones are still ordered correctly).
 If the LLM is re-prompted, it should compare the returned filename
 against the one it last acted on (tracked in conversation context)
 and only respond when they differ.
@@ -54,9 +56,14 @@ def _parse_timestamp(name: str) -> str:
 
 
 def get_latest() -> dict:
-    """Return the most recent transcript file's content."""
+    """Return the most recent transcript file's content.
+
+    Files are sorted by filesystem mtime (not filename) so transcripts
+    written by processes running in a different timezone (e.g. the
+    container's UTC vs the host's CEST) are still ordered correctly.
+    """
     _ensure_dir()
-    files = sorted(p for p in TRANSCRIPTS_DIR.glob("transcript-*.txt"))
+    files = list(TRANSCRIPTS_DIR.glob("transcript-*.txt"))
     if not files:
         return {
             "status": "ok",
@@ -66,7 +73,7 @@ def get_latest() -> dict:
             "message": "no transcripts yet (directory is empty)",
         }
 
-    latest = files[-1]
+    latest = max(files, key=lambda p: p.stat().st_mtime)
     text = latest.read_text(encoding="utf-8", errors="replace").rstrip("\n")
     stat = latest.stat()
     return {
@@ -119,7 +126,7 @@ def follow(interval: float) -> int:
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Watch a directory of transcription files (latest = highest sort order)",
+        description="Watch a directory of transcription files (latest = most recent by mtime)",
     )
     g = p.add_mutually_exclusive_group()
     g.add_argument("--get-latest", action="store_true",
