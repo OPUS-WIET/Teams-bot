@@ -65,6 +65,7 @@ Teams-bot/
 │   ├── scroll.py  map_buttons.py   ← scrolling + element lookup
 │   ├── network_capture.py          ← tshark via `docker exec` from host
 │   ├── stream.py  login_teams.py   ← media generation + login automation
+│   ├── video_stream.py             ← video (mp4/webm) as camera
 │   ├── contacts.py  audit_logger.py
 │   └── _cdp_forwarder.py           ← runs inside container: 0.0.0.0:9222 → 127.0.0.1:9223
 │
@@ -146,6 +147,7 @@ tool net --stop --session my_session
 tool contacts --list
 tool audit --event task_end --detail "..."
 tool stream --speak "Hello"             # TTS into the active call (if any)
+tool video_stream --inject-video data/fake-video.mp4  # using video as camera in teams
 
 # Conversational call: listen to remote party and reply
 docker exec -d teams-agent bash -c 'cd /app && nohup python3 tools/listener.py --capture-system --sink-monitor virtual_mic.monitor --vosk-model /data/vosk-models/vosk-model-en-us-0.22-lgraph --vad-mode 2 > /logs/system_capture_container.log 2>&1 &'
