@@ -25,6 +25,7 @@ If something's broken: [`troubleshooting.md`](troubleshooting.md).
 
 - [`tutorials/01-login-and-call.md`](tutorials/01-login-and-call.md) — first end-to-end run, ~2 min
 - [`tutorials/02-hold-a-conversation.md`](tutorials/02-hold-a-conversation.md) — listen → think → respond loop, ~10 min
+- [`tutorials/03-join-community-meeting.md`](tutorials/03-join-community-meeting.md) — join a community meeting via the Events tab, ~3 min
 
 ### Operations
 
