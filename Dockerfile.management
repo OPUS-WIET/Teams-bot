@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+# Teams AI Agent — Management Container
+# Runs the Pi Agent and Python CLI tools (`tool` commands).
+
+FROM python:3.11-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITECODESTRINGS=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+# Required for Pi: Node.js, curl, git, jq, build tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+        git \
+        ffmpeg \
+        jq \
+        ca-certificates \
+        build-essential \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Requirements instalation
+COPY requirements.txt /app/requirements.txt
+RUN python3 -m pip install --no-cache-dir --upgrade 'setuptools<81' && \
+    python3 -m pip install --no-cache-dir -r /app/requirements.txt
+
+# Pi Agent instalation by curl (npm fallback)
+RUN curl -fsSL https://pi.earendil.works/install.sh | bash || \
+    npm install -g @earendil/pi-coding-agent || true
+
+# Copy tools, config, scripts
+COPY env.bash /app/env.bash
+COPY tools/ /app/tools/
+COPY config/ /app/config/
+
+RUN chmod +x /app/env.bash /app/tools/*.py
+
+# Creating directories
+RUN mkdir -p /captures /logs /data
+
+# Default environment variables for the management container
+ENV CDP_URL=http://teams-agent:9222 \
+    TEAMS_CAPTURES_DIR=/captures \
+    TEAMS_LOGS_DIR=/logs \
+    TEAMS_DATA_DIR=/data
+
+# Working in background
+CMD ["tail", "-f", "/dev/null"]

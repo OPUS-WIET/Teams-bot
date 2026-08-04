@@ -17,6 +17,7 @@
 #   CDP_URL=http://localhost:9222 pi
 
 services:
+  #First conteriner: Chromium
   agent:
     build:
       context: .
@@ -65,6 +66,31 @@ services:
       - TEAMS_PASSWORD=${TEAMS_PASSWORD:-}
 
     # Keep the container running; entrypoint.sh is the supervisor.
+    restart: unless-stopped
+
+  #Second container: Brain - Pi Agent and CLI tools
+  management:
+    build:
+      context: .
+      dockerfile: Dockerfile.management
+    image: teams-management:latest
+    container_name: teams-management
+    hostname: teams-management
+    networks:
+      - agent-net
+    volumes:
+      - ./captures:/captures
+      - ./logs:/logs
+      - ./data:/data
+      - ./docs:/app/docs
+      - ./.pi:/app/.pi
+    environment:
+      - CDP_URL=http://teams-agent:9222
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - TEAMS_EMAIL=${TEAMS_EMAIL:-}
+      - TEAMS_PASSWORD=${TEAMS_PASSWORD:-}
+    depends_on:
+      - agent
     restart: unless-stopped
 
   # Optional: VNC viewer so a human can watch the browser on the
