@@ -84,6 +84,10 @@ services:
       - ./data:/data
       - ./docs:/app/docs
       - ./.pi:/app/.pi
+      - ./setup:/app/setup
+      - ./AGENTS.md:/app/AGENTS.md
+      - ./README.md:/app/README.md
+      - ./credentials.txt:/app/credentials.txt
     environment:
       - CDP_URL=http://teams-agent:9222
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}

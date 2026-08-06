@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         jq \
         ca-certificates \
         build-essential \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
@@ -28,9 +28,8 @@ COPY requirements.txt /app/requirements.txt
 RUN python3 -m pip install --no-cache-dir --upgrade 'setuptools<81' && \
     python3 -m pip install --no-cache-dir -r /app/requirements.txt
 
-# Pi Agent instalation by curl (npm fallback)
-RUN curl -fsSL https://pi.earendil.works/install.sh | bash || \
-    npm install -g @earendil/pi-coding-agent || true
+# Pi Agent instalation by curl
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 
 # Copy tools, config, scripts
 COPY env.bash /app/env.bash
