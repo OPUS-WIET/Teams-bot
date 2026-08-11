@@ -23,6 +23,16 @@ PROFILE_DIR="${TEAMS_DATA_DIR:-/data}/chromium-profile"
 LOG_DIR="${TEAMS_LOGS_DIR:-/logs}"
 CAPTURE_DIR="${TEAMS_CAPTURES_DIR:-/captures}"
 
+# Listener (capture-system mode) configuration. The listener uses
+# PulseAudio's `parec` on virtual_mic.monitor, pipes PCM through
+# webrtcvad+Vosk, and writes transcripts to /data/transcripts/.
+# Set LISTENER_AUTOSTART=0 to skip launching it at container start.
+LISTENER_AUTOSTART="${LISTENER_AUTOSTART:-1}"
+LISTENER_VOSK_MODEL="${LISTENER_VOSK_MODEL:-vosk-model-en-us-0.22-lgraph}"
+LISTENER_VAD_MODE="${LISTENER_VAD_MODE:-2}"
+LISTENER_SINK_MONITOR="${LISTENER_SINK_MONITOR:-virtual_mic.monitor}"
+LISTENER_LOG_FILE="${LISTENER_LOG_FILE:-$LOG_DIR/system_capture_container.log}"
+
 # Two CDP ports:
 # - CDP_PORT is what the host publishes (and what tools on the host
 #   connect to). The forwarder listens on this one.
@@ -215,16 +225,21 @@ CHROMIUM_CMD=(
 # ---------------------------------------------------------------------------
 CHROMIUM_PID=""
 TSHARK_PID=""
+LISTENER_PID=""
 
 cleanup() {
     log "shutting down"
     [ -n "$CHROMIUM_PID" ]   && kill "$CHROMIUM_PID"   2>/dev/null || true
     [ -n "$FORWARDER_PID" ]  && kill "$FORWARDER_PID"  2>/dev/null || true
     [ -n "$TSHARK_PID" ]     && kill "$TSHARK_PID"     2>/dev/null || true
+    # Kill the listener's whole process group (listener + its parec child)
+    # by sending SIGTERM to its pgid.
+    [ -n "$LISTENER_PID" ]   && kill -- -"$LISTENER_PID" 2>/dev/null || true
     [ -n "$PULSE_PID" ]      && kill "$PULSE_PID"      2>/dev/null || true
     # Belt-and-braces: if we lost PULSE_PID for any reason, kill any
     # remaining pulseaudio processes we started.
     pkill -f 'pulseaudio --daemonize' 2>/dev/null || true
+    pkill -f 'tools/listener.py'      2>/dev/null || true
     exit 0
 }
 trap cleanup SIGTERM SIGINT
@@ -287,14 +302,66 @@ start_tshark() {
     log "tshark pid $TSHARK_PID on $CAP_IFACE -> $PCAP"
 }
 
+# ---------------------------------------------------------------------------
+# 5a. Listener (capture-system mode).
+#
+# This is the *working* path for transcribing remote-party audio in a
+# Teams call. The WebSocket path (tool listener --start, used by the
+# page-side JS hook __teamsStreamRemote) is blocked by Teams' CSP — see
+# `.pi/skills/transcripts/SKILL.md`. capture-system spawns `parec` on
+# PulseAudio's virtual_mic.monitor source, pipes 16 kHz mono Int16 PCM
+# through webrtcvad (VAD) and Vosk (ASR), and writes each finalized
+# segment to /data/transcripts/transcript-*.txt — bind-mounted to the
+# host. The host can then read the latest transcript via
+# `tool transcribe --get-latest`.
+#
+# We launch the listener in its own session (setsid) so its parec child
+# is in a separate process group; the cleanup trap then kills the whole
+# group with `kill -- -$LISTENER_PID`.
+#
+# The model is auto-downloaded by tools/listener.py itself on first run
+# (--capture-system checks find_vosk_model and downloads if missing), so
+# no separate --setup step is needed here.
+# ---------------------------------------------------------------------------
+start_listener() {
+    if [ "$LISTENER_AUTOSTART" != "1" ]; then
+        log "listener autostart disabled (LISTENER_AUTOSTART=$LISTENER_AUTOSTART)"
+        LISTENER_PID=""
+        return 0
+    fi
+
+    log "starting listener (capture-system on $LISTENER_SINK_MONITOR, vosk=$LISTENER_VOSK_MODEL, vad-mode=$LISTENER_VAD_MODE)"
+    : > "$LISTENER_LOG_FILE"
+    chmod 666 "$LISTENER_LOG_FILE" 2>/dev/null || true
+
+    setsid python3 /app/tools/listener.py \
+            --capture-system \
+            --sink-monitor "$LISTENER_SINK_MONITOR" \
+            --vosk-model "$LISTENER_VOSK_MODEL" \
+            --vad-mode "$LISTENER_VAD_MODE" \
+            >> "$LISTENER_LOG_FILE" 2>&1 &
+    LISTENER_PID=$!
+    log "listener pid $LISTENER_PID (log: $LISTENER_LOG_FILE)"
+
+    # Give it a few seconds to detect PulseAudio / sink-monitor / model
+    # issues. If it dies within this window, leave LISTENER_PID empty so
+    # the supervisor doesn't try to restart it in a tight loop.
+    sleep 3
+    if ! kill -0 "$LISTENER_PID" 2>/dev/null; then
+        log "WARNING: listener exited within 3s of startup; check $LISTENER_LOG_FILE"
+        LISTENER_PID=""
+    fi
+}
+
 start_chromium
 # Give chromium a moment to bind CDP before tshark starts.
 sleep 2
 start_forwarder
 sleep 1
 start_tshark
+start_listener
 
-log "supervisor running (chromium=$CHROMIUM_PID forwarder=$FORWARDER_PID tshark=$TSHARK_PID)"
+log "supervisor running (chromium=$CHROMIUM_PID forwarder=$FORWARDER_PID tshark=$TSHARK_PID listener=$LISTENER_PID)"
 while true; do
     if ! kill -0 "$CHROMIUM_PID" 2>/dev/null; then
         log "chromium died; restarting in 2s"
@@ -310,6 +377,11 @@ while true; do
         log "forwarder died; restarting"
         sleep 1
         start_forwarder
+    fi
+    if [ -n "$LISTENER_PID" ] && ! kill -0 "$LISTENER_PID" 2>/dev/null; then
+        log "listener died; restarting"
+        sleep 2
+        start_listener
     fi
     sleep 5
 done

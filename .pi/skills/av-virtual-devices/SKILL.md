@@ -7,16 +7,41 @@ description: "Speaks text (TTS) or plays a WAV file into the running Teams call 
 
 ## TL;DR
 
+⚠️ **ALWAYS run `--prepare` BEFORE starting a call** (see below)
+
 ```bash
-# Speak text mid-call (no restart, call preserved, mic stays unmuted)
-tool stream --speak "Hi, it's user 1. Container test 123."
+# Step 1: Prepare audio injector (ONCE, before call)
+tool stream --prepare
+
+# Step 2: Start the call via Teams UI
+tool click --locator '[data-tid="chat-call-audio-button"]'
+sleep 3
+
+# Step 3: Speak text (works during active call)
+tool stream --speak "Hi, this is a message."
 
 # Play a WAV file mid-call
-tool stream --inject-audio /home/kacper/Teams-bot/data/my-recording.wav
+tool stream --inject-audio /path/to/file.wav
 
-# Verify the setup (PulseAudio sink exists, fake mic is the default device)
+# Verify the setup (PulseAudio sink exists)
 tool stream --silent-call
 ```
+
+### ⚠️ CRITICAL: The --prepare Workflow
+
+**You MUST run `tool stream --prepare` BEFORE starting a Teams call.**
+
+The `--prepare` flag installs an RTCPeerConnection tracker in the browser. This tracker captures all WebRTC connections Teams creates. Without it, `--speak` will fail with `js_error: no audio senders found`.
+
+**Correct order:**
+1. `tool stream --prepare` — installs tracker, reloads page
+2. Navigate to Teams and start the call
+3. `tool stream --speak "Hello!"` — now works
+
+**Wrong order (will fail):**
+1. Start the call
+2. `tool stream --prepare` — too late, connections already exist
+3. `tool stream --speak` — returns "no audio senders found"
 
 The injection is one-shot: the message plays once, then the mic goes back
 to silence. Multiple messages in a row work without any restart.
@@ -71,6 +96,15 @@ in its normal (unmuted) state. The replace is transparent to Teams'
 UI; the user just hears TTS where there was silence.
 
 ## Commands
+
+### --prepare (REQUIRED before first call)
+
+    tool stream --prepare
+
+Installs the RTCPeerConnection audio-injector script and reloads the page.
+Run ONCE after container start or browser restart, BEFORE starting any Teams call.
+
+If the browser restarts (e.g., Chromium crash), re-run `--prepare`.
 
 ### Speak text (TTS, one-shot)
 
@@ -161,7 +195,7 @@ glitches, no overlap, no Chromium restart, no mic state change.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `tool stream --speak` returns `js_error: no audio senders found` | No active call | Start a call first; the function only works during a call |
+| `tool stream --speak` returns `js_error: no audio senders found` | Init script not installed | Run `tool stream --prepare` BEFORE starting the call. If browser restarted, re-run `--prepare`. |
 | `js_error: replaceTrack failed on all senders` | The peer connection rejected the track (rare; usually a Teams reconnection state) | Wait a few seconds and retry; if it persists, hang up and re-call |
 | `Duration_s ~ audio_duration_s + ~1s` | Normal; includes Chromium round-trip + AudioContext setup | None needed |
 | `getUserMedia` fails (only visible if you call it manually via `tool browser --evaluate`) | Page is `about:blank` or the fake-device flags were removed from `entrypoint.sh` | Navigate to Teams; if flags are missing, rebuild the image |

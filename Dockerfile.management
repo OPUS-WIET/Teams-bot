@@ -42,7 +42,7 @@ RUN chmod +x /app/env.bash /app/tools/*.py
 RUN mkdir -p /captures /logs /data
 
 # Default environment variables for the management container
-ENV CDP_URL=http://teams-agent:9222 \
+ENV CDP_URL=http://172.27.0.2:9222 \
     TEAMS_CAPTURES_DIR=/captures \
     TEAMS_LOGS_DIR=/logs \
     TEAMS_DATA_DIR=/data

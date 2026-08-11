@@ -3,6 +3,7 @@ playwright>=1.49.0
 
 # Tool layer support.
 pyyaml>=6.0
+rapidfuzz>=3.0.0
 structlog>=24.0.0
 python-dotenv>=1.0.0
 edge-tts>=6.1.0

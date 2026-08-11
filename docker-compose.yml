@@ -36,7 +36,8 @@ services:
     # explicit network so Docker doesn't accidentally expose other
     # containers' services.
     networks:
-      - agent-net
+      agent-net:
+        ipv4_address: 172.27.0.2
 
     # No host filesystem mounts beyond the project subdirs. The
     # captures / logs / data dirs are bind-mounted so the host and
@@ -64,6 +65,12 @@ services:
       - BROWSER_VIEWPORT_HEIGHT=1080
       - TEAMS_EMAIL=${TEAMS_EMAIL:-}
       - TEAMS_PASSWORD=${TEAMS_PASSWORD:-}
+      # Listener (capture-system mode) — auto-launched in entrypoint.sh
+      # at container deploy time. Set LISTENER_AUTOSTART=0 to skip.
+      - LISTENER_AUTOSTART=${LISTENER_AUTOSTART:-1}
+      - LISTENER_VOSK_MODEL=${LISTENER_VOSK_MODEL:-vosk-model-en-us-0.22-lgraph}
+      - LISTENER_VAD_MODE=${LISTENER_VAD_MODE:-2}
+      - LISTENER_SINK_MONITOR=${LISTENER_SINK_MONITOR:-virtual_mic.monitor}
 
     # Keep the container running; entrypoint.sh is the supervisor.
     restart: unless-stopped
@@ -77,7 +84,8 @@ services:
     container_name: teams-management
     hostname: teams-management
     networks:
-      - agent-net
+      agent-net:
+        ipv4_address: 172.27.0.3
     volumes:
       - ./captures:/captures
       - ./logs:/logs
@@ -89,7 +97,6 @@ services:
       - ./README.md:/app/README.md
       - ./credentials.txt:/app/credentials.txt
     environment:
-      - CDP_URL=http://teams-agent:9222
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - TEAMS_EMAIL=${TEAMS_EMAIL:-}
       - TEAMS_PASSWORD=${TEAMS_PASSWORD:-}
@@ -118,6 +125,10 @@ services:
 networks:
   agent-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.27.0.0/24
+          gateway: 172.27.0.1
 
 # No named volumes — we bind-mount the project subdirs so the host can
 # see the captures, logs, and persistent profile.

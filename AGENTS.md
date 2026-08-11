@@ -32,6 +32,16 @@ Pi (the LLM — that's you)                    Chromium 131  (long-running)
                   (docker port forward)
 ```
 
+## CDP Endpoint Access
+
+| From | Use | Notes |
+|------|-----|-------|
+| Host machine | `http://localhost:9222` | Requires `ports: 9222` in docker-compose |
+| teams-agent container | `http://172.27.0.2:9222` | teams-browser container's internal IP |
+| Same container | `http://localhost:9222` | If forwarder is running |
+
+The `env.bash` auto-detects the correct URL. Override with: `export CDP_URL=http://IP:9222`
+
 The veth pair / network namespace plan in the entrypoint is a
 best-effort fallback; in practice the kernel doesn't allow
 `unshare -n` under Docker's default seccomp profile. The container
@@ -98,9 +108,9 @@ Teams-bot/
 
 2. **Source the env.** From the project root, in any new shell:
    ```bash
-   source env.bash
+   source env.bash   # auto-detects CDP_URL (or export CDP_URL=http://172.27.0.2:9222)
    ```
-   This sets `CDP_URL=http://localhost:9222` and puts `tool` on PATH.
+   This sets `CDP_URL` (auto-detected) and puts `tool` on PATH.
 
 3. **Run a tool to verify the browser is reachable from this shell:**
    ```bash
@@ -150,12 +160,15 @@ tool stream --speak "Hello"             # TTS into the active call (if any)
 tool video_stream --inject-video data/fake-video.mp4  # using video as camera in teams
 
 # Conversational call: listen to remote party and reply
-docker exec -d teams-agent bash -c 'cd /app && nohup python3 tools/listener.py --capture-system --sink-monitor virtual_mic.monitor --vosk-model /data/vosk-models/vosk-model-en-us-0.22-lgraph --vad-mode 2 > /logs/system_capture_container.log 2>&1 &'
+# The listener (capture-system mode) auto-starts inside the container
+# at deploy time and writes transcripts to data/transcripts/. Override
+# with LISTENER_AUTOSTART=0 (compose env or entrypoint env) to disable.
+docker exec teams-agent ps aux | grep -E 'parec|listener'   # verify it is running
 tool transcribe --get-latest            # read what was said
+# Logs (in-container): /logs/system_capture_container.log
 
 # Inside the container
 /app/setup/setup_inside_container.sh status
-docker exec teams-agent ps aux | grep -E 'parec|listener'   # check capture is running
 ```
 
 ## When the user asks for browser work
