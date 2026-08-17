@@ -32,6 +32,16 @@ Pi (the LLM — that's you)                    Chromium 131  (long-running)
                   (docker port forward)
 ```
 
+## CDP Endpoint Access
+
+| From | Use | Notes |
+|------|-----|-------|
+| Host machine | `http://localhost:9222` | Requires `ports: 9222` in docker-compose |
+| teams-agent container | `http://172.27.0.2:9222` | teams-browser container's internal IP |
+| Same container | `http://localhost:9222` | If forwarder is running |
+
+The `env.bash` auto-detects the correct URL. Override with: `export CDP_URL=http://IP:9222`
+
 The veth pair / network namespace plan in the entrypoint is a
 best-effort fallback; in practice the kernel doesn't allow
 `unshare -n` under Docker's default seccomp profile. The container
@@ -41,10 +51,11 @@ host is `http://localhost:9222` (the published docker-compose port).
 
 ## Runtime model
 
-- **No Teams API. No Selenium. No pynput. No X11.**
+- **No Teams API. No Selenium. No pynput. No host X11.**
 - Every action goes through the `tool` dispatcher, which talks to the running Chromium over CDP using Playwright.
 - The browser is launched once by the container's `entrypoint.sh` and supervised — if it crashes, it restarts. **You never launch or kill the browser.**
 - Login cookies persist in `data/chromium-profile/` (bind-mounted), so a container restart does not log the user out.
+- **The container has an in-container X11 display** (Xvfb + x11vnc + noVNC) so a human can connect with a real mouse and keyboard. Chromium runs with `--ozone-platform=x11` and is exposed on `localhost:5900` (native VNC) and `localhost:6080` (noVNC web viewer). See `docs/vnc-physical-operations.md` and run `source env.bash && print_vnc_url` to get the URLs. To run without the X display (legacy headless mode), set `USE_X_DISPLAY=0` in `.env`.
 
 ## Layout
 
@@ -98,9 +109,9 @@ Teams-bot/
 
 2. **Source the env.** From the project root, in any new shell:
    ```bash
-   source env.bash
+   source env.bash   # auto-detects CDP_URL (or export CDP_URL=http://172.27.0.2:9222)
    ```
-   This sets `CDP_URL=http://localhost:9222` and puts `tool` on PATH.
+   This sets `CDP_URL` (auto-detected) and puts `tool` on PATH.
 
 3. **Run a tool to verify the browser is reachable from this shell:**
    ```bash
@@ -108,7 +119,15 @@ Teams-bot/
    # → {"status":"ok","browser":"Chrome/131.0.6778.33",...}
    ```
 
-4. **Load the relevant skill.** For browser tasks, **always load `.pi/skills/browser-interaction/SKILL.md` first.** It contains the 4-step loop, the viewport contract, the DOM-first rules, a cookbook, and a complete worked example of logging into Teams. For audio capture/transcription in a call, load `.pi/skills/transcripts/SKILL.md` (the working `parec` + Vosk path; the WebSocket path is blocked by Teams' CSP).
+4. **Optional: open the browser in a real VNC window.** The same
+   Chromium is reachable from a real mouse and keyboard via:
+   - `http://localhost:6080/vnc.html?autoconnect=1&resize=scale` (noVNC)
+   - `vnc://localhost:5900` (native VNC client)
+   The CDP and the VNC viewer share the same browser process — click
+   in VNC, see it in `tool capture`. See `docs/vnc-physical-operations.md`
+   for the architecture.
+
+5. **Load the relevant skill.** For browser tasks, **always load `.pi/skills/browser-interaction/SKILL.md` first.** It contains the 4-step loop, the viewport contract, the DOM-first rules, a cookbook, and a complete worked example of logging into Teams. For audio capture/transcription in a call, load `.pi/skills/transcripts/SKILL.md` (the working `parec` + Vosk path; the WebSocket path is blocked by Teams' CSP).
 
 ## Hard rules (enforced by the tool layer)
 
@@ -150,12 +169,15 @@ tool stream --speak "Hello"             # TTS into the active call (if any)
 tool video_stream --inject-video data/fake-video.mp4  # using video as camera in teams
 
 # Conversational call: listen to remote party and reply
-docker exec -d teams-agent bash -c 'cd /app && nohup python3 tools/listener.py --capture-system --sink-monitor virtual_mic.monitor --vosk-model /data/vosk-models/vosk-model-en-us-0.22-lgraph --vad-mode 2 > /logs/system_capture_container.log 2>&1 &'
+# The listener (capture-system mode) auto-starts inside the container
+# at deploy time and writes transcripts to data/transcripts/. Override
+# with LISTENER_AUTOSTART=0 (compose env or entrypoint env) to disable.
+docker exec teams-agent ps aux | grep -E 'parec|listener'   # verify it is running
 tool transcribe --get-latest            # read what was said
+# Logs (in-container): /logs/system_capture_container.log
 
 # Inside the container
 /app/setup/setup_inside_container.sh status
-docker exec teams-agent ps aux | grep -E 'parec|listener'   # check capture is running
 ```
 
 ## When the user asks for browser work

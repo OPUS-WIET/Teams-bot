@@ -5,70 +5,90 @@ the host, and a **long-running Chromium** inside a single Docker
 container. They talk over the Chrome DevTools Protocol on a
 published TCP port.
 
-The container also runs a small Python listener (Vosk) and a
-PulseAudio null-sink. Together they form the audio capture pipeline
-described in [`audio-pipeline.md`](audio-pipeline.md).
+The container also runs a small Python listener (Vosk), a
+PulseAudio null-sink, and (per Phase 1-3 of
+[`vnc-physical-operations.md`](vnc-physical-operations.md)) an
+Xvfb + x11vnc + websockify stack so a human can drive the same
+browser via VNC. The audio capture pipeline is described in
+[`audio-pipeline.md`](audio-pipeline.md).
 
 ## The shape of it
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│  HOST (the LLM brain)                                        │
-│                                                              │
-│  Pi — the agent                                              │
-│    • reads screenshots                                       │
-│    • reasons turn by turn                                    │
-│    • issues one `tool <cmd>` per step                        │
-│    • `source env.bash` to put `tool` on PATH                 │
-│                                                              │
-│  `tool` CLI (tools/*.py)                                     │
-│    • stateless Python scripts                                │
-│    • each one connects to CDP at $CDP_URL                    │
-│    • appends to logs/audit.jsonl                             │
-└──────────────────────┬───────────────────────────────────────┘
-                       │ HTTP/WebSocket to localhost:9222
-                       │ (docker-compose publishes 9222→9222)
-┌──────────────────────▼───────────────────────────────────────┐
-│  CONTAINER: teams-agent                                      │
-│                                                              │
-│  ┌────────────────────────────────────────────────────────┐  │
-│  │ Chromium 131 (headless, long-running)                  │  │
-│  │   --user-data-dir=/data/chromium-profile               │  │
-│  │   --use-fake-device-for-media-stream                   │  │
-│  │   --use-file-for-fake-audio-capture=/data/fake-audio.wav│ │
-│  │   --remote-debugging-port=9223 (internal)              │  │
-│  │                                                        │  │
-│  │  • loads https://teams.live.com/v2/                    │  │
-│  │  • gets RTCPeerConnections (calls) and audio tracks    │  │
-│  │  • audio senders ← TTS via JS track replacement        │  │
-│  │  • audio receivers ─► audio service ─► PulseAudio      │  │
-│  └────────────────────────────────────────────────────────┘  │
-│                       │                                      │
-│                       │ Chromium's audio service plays the    │
-│                       │ decoded remote-audio to the only      │
-│                       │ PulseAudio sink: virtual_mic          │
-│                       ▼                                      │
-│  ┌────────────────────────────────────────────────────────┐  │
-│  │ PulseAudio (in-container)                              │  │
-│  │   virtual_mic   ← Chromium's sink-inputs (4 of them)   │  │
-│  │   virtual_mic.monitor  ← parec reads this              │  │
-│  └────────────────────────────────────────────────────────┘  │
-│                       │                                      │
-│                       ▼                                      │
-│  ┌────────────────────────────────────────────────────────┐  │
-│  │ listener.py --capture-system                           │  │
-│  │   parec 16k mono Int16 LE  ──►  webrtcvad  ──►  Vosk   │  │
-│  │                                          │             │  │
-│  │                                          ▼ writes      │  │
-│  │                            /data/transcripts/*.txt     │  │
-│  └────────────────────────────────────────────────────────┘  │
-│                       │ bind mount (./data on host)          │
-│  ┌────────────────────▼───────────────────────────────────┐  │
-│  │ tshark on eth0 (capture)                                │  │
-│  │ entrypoint.sh supervisor (restarts Chromium on crash)   │  │
-│  │ _cdp_forwarder.py (0.0.0.0:9222 → 127.0.0.1:9223)       │  │
-│  └─────────────────────────────────────────────────────────┘  │
-└──────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│  HOST (the LLM brain + a human at the keyboard)                │
+│                                                                │
+│  Pi — the agent                                                │
+│    • reads screenshots                                         │
+│    • reasons turn by turn                                      │
+│    • issues one `tool <cmd>` per step                          │
+│    • `source env.bash` to put `tool` on PATH                   │
+│                                                                │
+│  `tool` CLI (tools/*.py)                                       │
+│    • stateless Python scripts                                  │
+│    • each one connects to CDP at $CDP_URL                      │
+│    • appends to logs/audit.jsonl                               │
+│                                                                │
+│  Human (browser or VNC client)                                 │
+│    • opens http://localhost:6080/vnc.html  (noVNC web viewer)  │
+│    • or vnc://localhost:5900               (native VNC client) │
+└────────────┬────────────────────────────────┬────────────────┬┘
+             │ HTTP/WS to localhost:9222 (CDP) │ WS to 9222→5900│
+             │ docker-compose publishes 9222  │ (VNC: 5900)     │
+             │                                │ noVNC: 6080     │
+┌────────────▼────────────────────────────────▼────────────────▼───┐
+│  CONTAINER: teams-agent                                            │
+│                                                                     │
+│  ┌──────────────────────────────────────────────────────────────┐  │
+│  │ Display stack (Phases 1+3)                                  │  │
+│  │   Xvfb :99 1920x1080x24 (virtual framebuffer)               │  │
+│  │   x11vnc :5900 (RFB server; the X display as a VNC server)  │  │
+│  │   websockify :6080 (serves noVNC HTML; WS↔TCP proxy)        │  │
+│  │   Chromium renders into :99; VNC exposes it to the world.  │  │
+│  └──────────────────────────────────────────────────────────────┘  │
+│                              ▲                                     │
+│                              │ $DISPLAY=:99 + --ozone-platform=x11  │
+│  ┌───────────────────────────┴────────────────────────────────┐  │
+│  │ Chromium 131 (long-running, NOT headless by default)       │  │
+│  │   --user-data-dir=/data/chromium-profile                    │  │
+│  │   --use-fake-device-for-media-stream                        │  │
+│  │   --use-file-for-fake-audio-capture=/data/fake-audio.wav    │  │
+│  │   --remote-debugging-port=9223 (internal)                   │  │
+│  │                                                             │  │
+│  │  • loads https://teams.live.com/v2/                         │  │
+│  │  • gets RTCPeerConnections (calls) and audio tracks         │  │
+│  │  • audio senders ← TTS via JS track replacement             │  │
+│  │  • audio receivers ─► audio service ─► PulseAudio           │  │
+│  └─────────────────────────────────────────────────────────────┘  │
+│                              │                                     │
+│                              │ Chromium's audio service plays the  │
+│                              │ decoded remote-audio to the only   │
+│                              │ PulseAudio sink: virtual_mic       │
+│                              ▼                                     │
+│  ┌─────────────────────────────────────────────────────────────┐  │
+│  │ PulseAudio (in-container)                                   │  │
+│  │   virtual_mic   ← Chromium's sink-inputs (4 of them)        │  │
+│  │   virtual_mic.monitor  ← parec reads this                   │  │
+│  └─────────────────────────────────────────────────────────────┘  │
+│                              │                                     │
+│                              ▼                                     │
+│  ┌─────────────────────────────────────────────────────────────┐  │
+│  │ listener.py --capture-system                                │  │
+│  │   parec 16k mono Int16 LE  ──►  webrtcvad  ──►  Vosk        │  │
+│  │                                          │                  │  │
+│  │                                          ▼ writes           │  │
+│  │                            /data/transcripts/*.txt          │  │
+│  └─────────────────────────────────────────────────────────────┘  │
+│                              │ bind mount (./data on host)         │
+│  ┌───────────────────────────▼──────────────────────────────────┐  │
+│  │ tshark on eth0 (capture)                                     │  │
+│  │ entrypoint.sh supervisor:                                    │  │
+│  │   Chromium · Xvfb · x11vnc · websockify · tshark ·          │  │
+│  │   listener · pulseaudio · _cdp_forwarder                    │  │
+│  │   (each is restarted on crash; the controller is the        │  │
+│  │   old _cdp_forwarder that proxies 0.0.0.0:9222 → 127.0.0.1:9223) │  │
+│  └─────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
 ## How a `tool` command reaches the browser
@@ -80,16 +100,24 @@ described in [`audio-pipeline.md`](audio-pipeline.md).
      created and capture falls back to `eth0`).
    - Starts PulseAudio in dummy mode and loads a `virtual_mic`
      null-sink.
-   - Launches Chromium with CDP on `127.0.0.1:9223` and the
-     fake-device flags.
+   - **Starts Xvfb on `:99`** (Phase 1) — a virtual 1920×1080
+     framebuffer that Chromium can render into.
+   - **Starts x11vnc on `:5900`** (Phase 1) — exposes the X display
+     as a VNC server so a human can drive it with a real mouse.
+   - **Starts websockify on `:6080`** (Phase 3) — serves the noVNC
+     web UI and proxies WebSocket↔TCP traffic to x11vnc. The host
+     reaches it through `6080:6080`.
+   - Launches Chromium with `--ozone-platform=x11` so it renders
+     into Xvfb (Phase 2). CDP binds to `127.0.0.1:9223`. To use
+     legacy `--headless=new` mode, set `USE_X_DISPLAY=0`.
    - Starts a tiny TCP forwarder on `0.0.0.0:9222` that proxies to
      `127.0.0.1:9223`. (Chromium 131+ ignores
      `--remote-debugging-address`; this is the workaround.)
    - Starts `tshark` on the capture interface.
-   - Supervises all three.
+   - Supervises all of the above; restart on crash.
 3. The user (or Pi) sources `env.bash` from the project root, which
    sets `CDP_URL=http://localhost:9222` and puts the `tool`
-   dispatcher on PATH.
+   dispatcher on PATH. `print_vnc_url` prints the URLs.
 4. `tool <cmd>` runs a Python script under `tools/`. Each script
    opens a Playwright CDP connection, does its thing, closes the
    connection. No long-lived state in the tool layer itself.

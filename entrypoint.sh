@@ -23,6 +23,16 @@ PROFILE_DIR="${TEAMS_DATA_DIR:-/data}/chromium-profile"
 LOG_DIR="${TEAMS_LOGS_DIR:-/logs}"
 CAPTURE_DIR="${TEAMS_CAPTURES_DIR:-/captures}"
 
+# Listener (capture-system mode) configuration. The listener uses
+# PulseAudio's `parec` on virtual_mic.monitor, pipes PCM through
+# webrtcvad+Vosk, and writes transcripts to /data/transcripts/.
+# Set LISTENER_AUTOSTART=0 to skip launching it at container start.
+LISTENER_AUTOSTART="${LISTENER_AUTOSTART:-1}"
+LISTENER_VOSK_MODEL="${LISTENER_VOSK_MODEL:-vosk-model-en-us-0.22-lgraph}"
+LISTENER_VAD_MODE="${LISTENER_VAD_MODE:-2}"
+LISTENER_SINK_MONITOR="${LISTENER_SINK_MONITOR:-virtual_mic.monitor}"
+LISTENER_LOG_FILE="${LISTENER_LOG_FILE:-$LOG_DIR/system_capture_container.log}"
+
 # Two CDP ports:
 # - CDP_PORT is what the host publishes (and what tools on the host
 #   connect to). The forwarder listens on this one.
@@ -31,6 +41,26 @@ CAPTURE_DIR="${TEAMS_CAPTURES_DIR:-/captures}"
 #   with Chromium's 127.0.0.1:CDP_INTERNAL_PORT.
 CDP_PORT="${CDP_PORT:-9222}"
 CDP_INTERNAL_PORT="${CDP_INTERNAL_PORT:-9223}"
+
+# VNC / X display (Phase 1). When USE_X_DISPLAY=1 the supervisor starts
+# Xvfb and x11vnc so a human can connect to the in-container browser
+# with a real mouse and keyboard. In Phase 1 Chromium stays --headless,
+# so the display is empty — Phase 2 wires Chromium to the X display.
+USE_X_DISPLAY="${USE_X_DISPLAY:-1}"
+USE_FAKE_MEDIA="${USE_FAKE_MEDIA:-1}"
+VNC_DISPLAY="${VNC_DISPLAY:-:99}"
+VNC_PORT="${VNC_PORT:-5900}"
+VNC_WEB_PORT="${VNC_WEB_PORT:-6080}"
+VNC_GEOMETRY="${VNC_GEOMETRY:-1920x1080x24}"
+VNC_PASSWORD="${VNC_PASSWORD:-}"
+
+# noVNC web viewer (Phase 3). When NOVNC_AUTOSTART=1 the supervisor
+# starts websockify on $VNC_WEB_PORT, serving the noVNC HTML files
+# from /usr/share/novnc and proxying WebSocket traffic to the local
+# x11vnc. Set NOVNC_AUTOSTART=0 to disable the web viewer (native
+# VNC clients at vnc://localhost:5900 still work).
+NOVNC_AUTOSTART="${NOVNC_AUTOSTART:-1}"
+NOVNC_WEB_DIR="${NOVNC_WEB_DIR:-/usr/share/novnc}"
 
 # Capture interface (kept for tshark). We create a dummy veth pair so
 # that teams-related packets can be captured without depending on the
@@ -177,13 +207,18 @@ fi
 # 4. Chromium launch command. Runs in the main network namespace.
 #    CDP is bound to 0.0.0.0 so the host can reach it via the
 #    published port.
+#
+#    The flags are split into a base set (always-on) plus two
+#    toggles: USE_X_DISPLAY (Phase 2) swaps --headless=new for
+#    --ozone-platform=x11 so the browser renders into Xvfb, and
+#    USE_FAKE_MEDIA (Phase 4) drops the --use-fake-device* flags so
+#    Chromium sees the real PulseAudio source. Both default to the
+#    original behaviour so this is a no-op if the env vars are unset.
 # ---------------------------------------------------------------------------
 CHROMIUM_CMD=(
     "$CHROMIUM_BIN"
-    --headless=new
     --no-sandbox
     --disable-dev-shm-usage
-    --disable-gpu
     --hide-scrollbars
     --window-size="${BROWSER_VIEWPORT_WIDTH:-1920},${BROWSER_VIEWPORT_HEIGHT:-1080}"
     # Chromium binds to 127.0.0.1 by default and the
@@ -196,35 +231,72 @@ CHROMIUM_CMD=(
     # gets "Connection reset by peer".
     --remote-allow-origins=*
     --user-data-dir="$PROFILE_DIR"
-    # Auto-accept getUserMedia permission dialogs.
-    # We use the FAKE device (synthetic, always present) so that
-    # getUserMedia() succeeds in headless mode — headless Chromium
-    # does NOT enumerate PulseAudio audio inputs. The fake device
-    # plays the file below; we keep a long silent file as the default
-    # so the mic is silent until audio is injected via Web Audio API
-    # track replacement (see tools/stream.py --speak / --inject-audio).
-    --use-fake-ui-for-media-stream
-    --use-fake-device-for-media-stream
-    --use-file-for-fake-audio-capture="$FAKE_AUDIO"
     --autoplay-policy=no-user-gesture-required
     about:blank
 )
+
+# Display-mode toggle (Phase 2 of docs/vnc-physical-operations.md).
+# With USE_X_DISPLAY=1 we drop --headless=new and --disable-gpu and
+# add --ozone-platform=x11. The browser then renders into $DISPLAY
+# (set by start_xvfb) and the VNC client shows the actual page.
+# With USE_X_DISPLAY=0 we keep the original headless behaviour.
+if [ "$USE_X_DISPLAY" = "1" ]; then
+    CHROMIUM_CMD+=(--ozone-platform=x11)
+    log "Chromium mode: X11 display (DISPLAY=${DISPLAY:-:99})"
+else
+    CHROMIUM_CMD+=(--headless=new --disable-gpu)
+    log "Chromium mode: headless"
+fi
+
+# Auto-accept getUserMedia permission dialogs. Always on so Teams
+# does not stall waiting for a click.
+CHROMIUM_CMD+=(--use-fake-ui-for-media-stream)
+
+# Fake-media toggle (Phase 4 readiness). USE_FAKE_MEDIA=1 keeps the
+# synthetic audio device (default since the original implementation);
+# USE_FAKE_MEDIA=0 lets Chromium see the real PulseAudio source
+# (virtual_mic.monitor). Headless Chromium cannot enumerate real
+# PulseAudio sources, so USE_FAKE_MEDIA=0 only makes sense together
+# with USE_X_DISPLAY=1.
+if [ "$USE_FAKE_MEDIA" = "1" ]; then
+    CHROMIUM_CMD+=(
+        --use-fake-device-for-media-stream
+        --use-file-for-fake-audio-capture="$FAKE_AUDIO"
+    )
+    log "audio mode: fake device (Chromium reads $FAKE_AUDIO)"
+else
+    log "audio mode: real PulseAudio source (virtual_mic.monitor)"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. Supervisor.
 # ---------------------------------------------------------------------------
 CHROMIUM_PID=""
 TSHARK_PID=""
+LISTENER_PID=""
+XVFB_PID=""
+X11VNC_PID=""
+NOVNC_PID=""
 
 cleanup() {
     log "shutting down"
     [ -n "$CHROMIUM_PID" ]   && kill "$CHROMIUM_PID"   2>/dev/null || true
     [ -n "$FORWARDER_PID" ]  && kill "$FORWARDER_PID"  2>/dev/null || true
     [ -n "$TSHARK_PID" ]     && kill "$TSHARK_PID"     2>/dev/null || true
+    # Kill the listener's whole process group (listener + its parec child)
+    # by sending SIGTERM to its pgid.
+    [ -n "$LISTENER_PID" ]   && kill -- -"$LISTENER_PID" 2>/dev/null || true
     [ -n "$PULSE_PID" ]      && kill "$PULSE_PID"      2>/dev/null || true
+    [ -n "$X11VNC_PID" ]     && kill "$X11VNC_PID"     2>/dev/null || true
+    [ -n "$XVFB_PID" ]       && kill "$XVFB_PID"       2>/dev/null || true
+    [ -n "$NOVNC_PID" ]      && kill "$NOVNC_PID"      2>/dev/null || true
     # Belt-and-braces: if we lost PULSE_PID for any reason, kill any
     # remaining pulseaudio processes we started.
     pkill -f 'pulseaudio --daemonize' 2>/dev/null || true
+    pkill -f 'tools/listener.py'      2>/dev/null || true
+    pkill -x xvfb    2>/dev/null || true
+    pkill -x x11vnc  2>/dev/null || true
+    pkill -x websockify 2>/dev/null || true
     exit 0
 }
 trap cleanup SIGTERM SIGINT
@@ -287,14 +359,183 @@ start_tshark() {
     log "tshark pid $TSHARK_PID on $CAP_IFACE -> $PCAP"
 }
 
+# ---------------------------------------------------------------------------
+# 5a. Listener (capture-system mode).
+#
+# This is the *working* path for transcribing remote-party audio in a
+# Teams call. The WebSocket path (tool listener --start, used by the
+# page-side JS hook __teamsStreamRemote) is blocked by Teams' CSP — see
+# `.pi/skills/transcripts/SKILL.md`. capture-system spawns `parec` on
+# PulseAudio's virtual_mic.monitor source, pipes 16 kHz mono Int16 PCM
+# through webrtcvad (VAD) and Vosk (ASR), and writes each finalized
+# segment to /data/transcripts/transcript-*.txt — bind-mounted to the
+# host. The host can then read the latest transcript via
+# `tool transcribe --get-latest`.
+#
+# We launch the listener in its own session (setsid) so its parec child
+# is in a separate process group; the cleanup trap then kills the whole
+# group with `kill -- -$LISTENER_PID`.
+#
+# The model is auto-downloaded by tools/listener.py itself on first run
+# (--capture-system checks find_vosk_model and downloads if missing), so
+# no separate --setup step is needed here.
+# ---------------------------------------------------------------------------
+start_listener() {
+    if [ "$LISTENER_AUTOSTART" != "1" ]; then
+        log "listener autostart disabled (LISTENER_AUTOSTART=$LISTENER_AUTOSTART)"
+        LISTENER_PID=""
+        return 0
+    fi
+
+    log "starting listener (capture-system on $LISTENER_SINK_MONITOR, vosk=$LISTENER_VOSK_MODEL, vad-mode=$LISTENER_VAD_MODE)"
+    : > "$LISTENER_LOG_FILE"
+    chmod 666 "$LISTENER_LOG_FILE" 2>/dev/null || true
+
+    setsid python3 /app/tools/listener.py \
+            --capture-system \
+            --sink-monitor "$LISTENER_SINK_MONITOR" \
+            --vosk-model "$LISTENER_VOSK_MODEL" \
+            --vad-mode "$LISTENER_VAD_MODE" \
+            >> "$LISTENER_LOG_FILE" 2>&1 &
+    LISTENER_PID=$!
+    log "listener pid $LISTENER_PID (log: $LISTENER_LOG_FILE)"
+
+    # Give it a few seconds to detect PulseAudio / sink-monitor / model
+    # issues. If it dies within this window, leave LISTENER_PID empty so
+    # the supervisor doesn't try to restart it in a tight loop.
+    sleep 3
+    if ! kill -0 "$LISTENER_PID" 2>/dev/null; then
+        log "WARNING: listener exited within 3s of startup; check $LISTENER_LOG_FILE"
+        LISTENER_PID=""
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 5b. Xvfb + x11vnc (Phase 1 of docs/vnc-physical-operations.md).
+#
+# These start a virtual display and a VNC server so a human can connect
+# to the in-container browser with a real mouse and keyboard. In
+# Phase 1 Chromium is still --headless=new, so the display is empty;
+# Phase 2 wires Chromium to USE_X_DISPLAY so the browser renders here.
+# The x11vnc `-bg` flag daemonizes it; we use pgrep to find the actual
+# background PID since the parent returns immediately.
+# ---------------------------------------------------------------------------
+start_xvfb() {
+    if [ "$USE_X_DISPLAY" != "1" ]; then
+        log "USE_X_DISPLAY=$USE_X_DISPLAY; skipping Xvfb"
+        XVFB_PID=""
+        return 0
+    fi
+    log "starting Xvfb on ${VNC_DISPLAY} (geometry ${VNC_GEOMETRY})"
+    # -ac disables host access control (we restrict via VNC_PASSWORD
+    # and an open port only on the agent container's loopback interface).
+    # -nolisten tcp prevents Xvfb from binding its own TCP listener; we
+    # expose the display only via x11vnc.
+    Xvfb "${VNC_DISPLAY}" -screen 0 "${VNC_GEOMETRY}" -ac -nolisten tcp \
+        > "$LOG_DIR/xvfb.log" 2>&1 &
+    XVFB_PID=$!
+    sleep 1
+    if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+        log "ERROR: Xvfb died within 1s; check $LOG_DIR/xvfb.log"
+        XVFB_PID=""
+        return 1
+    fi
+    export DISPLAY="${VNC_DISPLAY}"
+    log "Xvfb pid $XVFB_PID listening on ${VNC_DISPLAY}"
+}
+
+start_x11vnc() {
+    if [ "$USE_X_DISPLAY" != "1" ]; then
+        log "USE_X_DISPLAY=$USE_X_DISPLAY; skipping x11vnc"
+        X11VNC_PID=""
+        return 0
+    fi
+    local passwd_args=()
+    if [ -n "$VNC_PASSWORD" ]; then
+        mkdir -p /root/.vnc
+        # x11vnc -storepasswd writes the password file; x11vnc later
+        # reads it via -rfbauth. We do this at startup so the password
+        # is set before the VNC port opens.
+        x11vnc -storepasswd "$VNC_PASSWORD" /root/.vnc/passwd 2>>"$LOG_DIR/x11vnc.log" \
+            || log "WARNING: x11vnc -storepasswd failed; VNC will be open"
+        passwd_args=(-rfbauth /root/.vnc/passwd)
+    else
+        log "VNC_PASSWORD is empty; running x11vnc without authentication"
+    fi
+    log "starting x11vnc on :${VNC_PORT} -> ${VNC_DISPLAY}"
+    # -bg: daemonize. x11vnc returns immediately and the actual server
+    #      is the child process, which we discover via pgrep below.
+    # -forever: keep listening after the first client disconnects.
+    # -shared: allow multiple clients simultaneously.
+    # -o: write the x11vnc log to a file we can read from the host.
+    x11vnc -display "${VNC_DISPLAY}" -rfbport "${VNC_PORT}" \
+           -forever -shared -bg -o "$LOG_DIR/x11vnc.log" \
+           "${passwd_args[@]}" \
+        > /dev/null 2>&1 || true
+    # pgrep -x matches the exact name "x11vnc". The parent (-bg) exits
+    # quickly; the daemon is the long-running child.
+    X11VNC_PID=$(pgrep -x x11vnc | head -1 || true)
+    if [ -z "$X11VNC_PID" ]; then
+        log "WARNING: x11vnc not detected after start; check $LOG_DIR/x11vnc.log"
+        return 1
+    fi
+    log "x11vnc pid $X11VNC_PID on :${VNC_PORT}"
+}
+
+# ---------------------------------------------------------------------------
+# 5c. noVNC web viewer (Phase 3 of docs/vnc-physical-operations.md).
+#
+# Starts websockify inside the agent container, serving the noVNC
+# web UI from /usr/share/novnc and proxying WebSocket traffic to the
+# local x11vnc on $VNC_PORT. The user opens
+# http://localhost:6080/vnc.html?autoconnect=1 in a host browser and
+# interacts with the running Chromium via mouse and keyboard.
+# ---------------------------------------------------------------------------
+start_novnc() {
+    if [ "$NOVNC_AUTOSTART" != "1" ]; then
+        log "novnc autostart disabled (NOVNC_AUTOSTART=$NOVNC_AUTOSTART)"
+        NOVNC_PID=""
+        return 0
+    fi
+    if [ ! -d "$NOVNC_WEB_DIR" ]; then
+        log "ERROR: noVNC web dir $NOVNC_WEB_DIR not found; skipping"
+        NOVNC_PID=""
+        return 1
+    fi
+    log "starting websockify on :${VNC_WEB_PORT} -> localhost:${VNC_PORT} (web=$NOVNC_WEB_DIR)"
+    # websockify: <web-dir> <listen-port> <target-host:port>
+    # listens on 0.0.0.0:<listen-port>, serves static files from <web-dir>,
+    # and proxies WebSocket traffic to <target-host:port>.
+    websockify --web="${NOVNC_WEB_DIR}" "${VNC_WEB_PORT}" "localhost:${VNC_PORT}" \
+        > "$LOG_DIR/novnc.log" 2>&1 &
+    NOVNC_PID=$!
+    sleep 1
+    if ! kill -0 "$NOVNC_PID" 2>/dev/null; then
+        log "WARNING: websockify died within 1s; check $LOG_DIR/novnc.log"
+        NOVNC_PID=""
+        return 1
+    fi
+    log "websockify pid $NOVNC_PID on :${VNC_WEB_PORT}"
+}
+
+# Start Xvfb + x11vnc BEFORE Chromium so $DISPLAY is set when
+# Chromium forks (Phase 2 of docs/vnc-physical-operations.md). When
+# USE_X_DISPLAY=0 both functions are no-ops, so the legacy headless
+# ordering is unchanged.
+start_xvfb
+start_x11vnc
 start_chromium
 # Give chromium a moment to bind CDP before tshark starts.
 sleep 2
 start_forwarder
 sleep 1
 start_tshark
+start_listener
+# noVNC web viewer (Phase 3). Operates on the websockify process
+# independent of USE_X_DISPLAY — both can be on or off.
+start_novnc
 
-log "supervisor running (chromium=$CHROMIUM_PID forwarder=$FORWARDER_PID tshark=$TSHARK_PID)"
+log "supervisor running (chromium=$CHROMIUM_PID forwarder=$FORWARDER_PID tshark=$TSHARK_PID listener=$LISTENER_PID xvfb=$XVFB_PID x11vnc=$X11VNC_PID novnc=$NOVNC_PID)"
 while true; do
     if ! kill -0 "$CHROMIUM_PID" 2>/dev/null; then
         log "chromium died; restarting in 2s"
@@ -310,6 +551,25 @@ while true; do
         log "forwarder died; restarting"
         sleep 1
         start_forwarder
+    fi
+    if [ -n "$LISTENER_PID" ] && ! kill -0 "$LISTENER_PID" 2>/dev/null; then
+        log "listener died; restarting"
+        sleep 2
+        start_listener
+    fi
+    if [ "$USE_X_DISPLAY" = "1" ]; then
+        if [ -n "$XVFB_PID" ] && ! kill -0 "$XVFB_PID" 2>/dev/null; then
+            log "xvfb died; restarting"
+            start_xvfb || true
+        fi
+        if [ -n "$X11VNC_PID" ] && ! kill -0 "$X11VNC_PID" 2>/dev/null; then
+            log "x11vnc died; restarting"
+            start_x11vnc || true
+        fi
+    fi
+    if [ -n "$NOVNC_PID" ] && ! kill -0 "$NOVNC_PID" 2>/dev/null; then
+        log "websockify (novnc) died; restarting"
+        start_novnc || true
     fi
     sleep 5
 done

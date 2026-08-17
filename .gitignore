@@ -51,6 +51,8 @@ logs/last_pcap
 # Tmp dirs created by entrypoint
 logs/forwarder.log
 logs/entrypoint.log
+logs/xvfb.log
+logs/x11vnc.log
 
 # --- IDE / OS ---
 .vscode/

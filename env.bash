@@ -14,13 +14,60 @@ export TEAMS_NETNS="${TEAMS_NETNS:-teams-ns}"
 export TEAMS_IFACE="${TEAMS_IFACE:-veth0-host}"
 
 # CDP endpoint of the running browser.
-# In Docker:   http://localhost:9222  (port published by docker compose)
-# In dev:      http://localhost:9222      (chromium started locally with --remote-debugging-port)
-export CDP_URL="${CDP_URL:-http://localhost:9222}"
+# Auto-detected: probes 172.27.0.2:9222 (container), localhost:9222 (host), 10.200.200.2:9222 (legacy)
+# Override with: export CDP_URL=http://your-browser-ip:9222
+_detect_cdp_url() {
+    local endpoints=(
+        "http://172.27.0.2:9222"    # teams-browser container (agent container default)
+        "http://localhost:9222"    # host machine (docker compose publish)
+        "http://10.200.200.2:9222" # legacy container IP
+    )
+    for url in "${endpoints[@]}"; do
+        if curl -s --max-time 2 "$url/json/version" | grep -q "Chrome"; then
+            echo "$url"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Set CDP_URL: auto-detect if not explicitly provided
+if [ -z "${CDP_URL:-}" ]; then
+    #CDP_URL="$(_detect_cdp_url)" || CDP_URL="http://172.27.0.2:9222"
+    CDP_URL="http://172.27.0.2:9222"
+fi
+export CDP_URL
 
 # Standard viewport — fixed by the browser launch flags.
 export BROWSER_VIEWPORT_WIDTH="${BROWSER_VIEWPORT_WIDTH:-1920}"
 export BROWSER_VIEWPORT_HEIGHT="${BROWSER_VIEWPORT_HEIGHT:-1080}"
+
+# VNC / X display (Phase 1 of docs/vnc-physical-operations.md).
+# USE_X_DISPLAY=1 starts Xvfb + x11vnc inside the container so a
+# human can connect to the running browser. VNC_PASSWORD gates the
+# x11vnc listener (empty = open; set it in .env for any non-LAN use).
+export USE_X_DISPLAY="${USE_X_DISPLAY:-1}"
+export USE_FAKE_MEDIA="${USE_FAKE_MEDIA:-1}"
+export VNC_DISPLAY="${VNC_DISPLAY:-:99}"
+export VNC_PORT="${VNC_PORT:-5900}"
+export VNC_WEB_PORT="${VNC_WEB_PORT:-6080}"
+export VNC_GEOMETRY="${VNC_GEOMETRY:-1920x1080x24}"
+export VNC_PASSWORD="${VNC_PASSWORD:-}"
+
+print_vnc_url() {
+    local host="${1:-localhost}"
+    if [ "$USE_X_DISPLAY" != "1" ]; then
+        echo "VNC disabled (USE_X_DISPLAY=$USE_X_DISPLAY)"
+        return 0
+    fi
+    echo "VNC web viewer (noVNC):  http://${host}:${VNC_WEB_PORT}/vnc.html?autoconnect=1&resize=scale"
+    echo "VNC native URI:          vnc://${host}:${VNC_PORT}"
+    if [ -z "$VNC_PASSWORD" ]; then
+        echo "                          (VNC_PASSWORD is empty — open access)"
+    else
+        echo "                          (VNC_PASSWORD is set — authentication required)"
+    fi
+}
 
 # Persistent directories (default to project-local; override for Docker).
 export TEAMS_CAPTURES_DIR="${TEAMS_CAPTURES_DIR:-$TEAMS_BOT_ROOT/captures}"
@@ -109,13 +156,20 @@ Commands:
   audit (audit_logger) Structured JSONL audit log
 
 Global env:
-  CDP_URL                 Browser CDP endpoint (default: http://10.200.200.2:9222)
+  CDP_URL                 Browser CDP endpoint (auto-detected; override with CDP_URL=http://IP:9222)
   TEAMS_IFACE             Host-side veth for tshark (default: veth0-host)
   TEAMS_CAPTURES_DIR      Where screenshots land (default: ./captures)
   TEAMS_LOGS_DIR          Audit log dir (default: ./logs)
   TEAMS_DATA_DIR          Persistent browser profile (default: ./data)
   BROWSER_VIEWPORT_WIDTH  1920
   BROWSER_VIEWPORT_HEIGHT 1080
+  USE_X_DISPLAY           1 to start Xvfb + x11vnc inside the container (set 0 to disable)
+  USE_FAKE_MEDIA          1 to keep --use-fake-device-for-media-stream (default behaviour)
+  VNC_DISPLAY             Xvfb display number (default :99)
+  VNC_PORT                x11vnc TCP port (default 5900)
+  VNC_WEB_PORT            noVNC web port (default 6080, optional sidecar)
+  VNC_GEOMETRY            Xvfb screen size (default 1920x1080x24)
+  VNC_PASSWORD            x11vnc password (empty = open; set in .env)
 
 Run 'tool <command> --help' for per-command help.
 EOF

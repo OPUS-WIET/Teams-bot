@@ -1,9 +1,14 @@
 """Shared helpers for CDP-based tools.
 
+Browser connection: Set CDP_URL env var, or it auto-detects from:
+  - http://172.27.0.2:9222 (teams-browser container from agent container)
+  - http://localhost:9222 (host machine with docker compose)
+  - http://10.200.200.2:9222 (legacy)
+
 Every tool in this project talks to a long-running Chromium via the
 Chrome DevTools Protocol. The browser is launched once (by the entrypoint
 inside Docker, or by `chromium --remote-debugging-port=9222` in dev) and
-exposed at $CDP_URL (default http://10.200.200.2:9222).
+exposed at $CDP_URL (default http://172.27.0.2:9222).
 
 This module owns the connection lifecycle and the "which page is the
 active one" rule, so the individual tools stay tiny.
@@ -33,7 +38,7 @@ from playwright.sync_api import (
 # the env vars are explicitly set.
 PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 
-CDP_URL: str = os.environ.get("CDP_URL", "http://10.200.200.2:9222")
+CDP_URL: str = os.environ.get("CDP_URL", "http://172.27.0.2:9222")
 VIEWPORT_W: int = int(os.environ.get("BROWSER_VIEWPORT_WIDTH", "1920"))
 VIEWPORT_H: int = int(os.environ.get("BROWSER_VIEWPORT_HEIGHT", "1080"))
 

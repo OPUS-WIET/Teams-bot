@@ -38,6 +38,18 @@ tool capture -o captures/peek.png     # screenshot
 tool map --scan                       # all interactive elements
 ```
 
+**Note about VNC.** The same Chromium is reachable from a human
+mouse and keyboard via VNC / noVNC — the `USE_X_DISPLAY=1` default
+(Phase 2 of `docs/vnc-physical-operations.md`) makes the browser
+render into Xvfb and exposes:
+
+- `http://localhost:6080/vnc.html?autoconnect=1&resize=scale` (noVNC web viewer)
+- `vnc://localhost:5900` (native VNC client)
+
+When a human is connected via VNC **and** you are also issuing
+`tool click`/`tool type`, the two input methods can race. Either
+coordinate with the user or stick to one channel at a time.
+
 ---
 
 ## 2. The tool layer (cheat sheet)
@@ -220,6 +232,46 @@ tool browser --url https://example.com   # navigates the FIRST (active) page
 These are common right after login. The script `tool login` handles them automatically, but if you encounter one outside the login flow, look for buttons labeled "Yes", "Accept", "Allow", or similar — they're usually the only buttons in the modal.
 
 ---
+
+## 7b. Speaking in a Teams Call
+
+When asked to speak, send audio, or respond in a Teams call, you MUST prepare the audio injector first — **BEFORE starting the call**.
+
+```bash
+# Step 1: Prepare the audio injector (BEFORE the call — this reloads the page!)
+tool stream --prepare
+
+# Step 2: Start the call via Teams UI
+tool click --locator '[data-tid="chat-call-audio-button"]'
+sleep 3
+
+# Step 3: Verify call is active (status shows "In a call")
+tool map --scan 2>&1 | grep "In a call"
+
+# Step 4: Speak your message
+tool stream --speak "Hello, this is a message for you."
+```
+
+**⚠️ Critical: `--prepare` reloads the page, which DISCONNECTS any active call.**
+
+Correct order:
+1. `stream --prepare` (while NOT in a call)
+2. Start the call
+3. `stream --speak`
+
+Wrong order (will break the call):
+1. Start the call
+2. `stream --prepare` → page reloads → call drops ❌
+3. Restart the call
+4. `stream --speak`
+
+**If you already ran `--prepare` and lost a call:** restart the call first, then speak.
+
+**If you get `js_error: no audio senders found`:**
+- You ran `--prepare` AFTER starting the call. The reload killed the peer connections.
+- Re-start the call, then `stream --speak` will work (the tracker from the previous `--prepare` is still installed).
+
+**If the browser restarts:** re-run `--prepare` before the next call.
 
 ## 8. Failure modes — what to do
 

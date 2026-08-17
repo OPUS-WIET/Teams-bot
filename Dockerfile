@@ -20,7 +20,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 # tshark + networking + ffmpeg (ffmpeg is already in the Playwright image
-# but we install explicitly for clarity).
+# but we install explicitly for clarity). xvfb + x11vnc + X11 client
+# libraries are needed so the browser can render to a virtual display
+# (see docs/vnc-physical-operations.md, Phase 1+). novnc + websockify
+# are needed for the in-container web VNC viewer (Phase 3).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         tshark \
         iproute2 \
@@ -33,6 +36,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         pulseaudio-utils \
         gcc \
         python3-dev \
+        xvfb \
+        x11vnc \
+        novnc \
+        python3-websockify \
+        libxkbcommon-x11-0 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxrandr2 \
+        libxfixes3 \
+        libxext6 \
+        libxrender1 \
+        libxshmfence1 \
+        libgbm1 \
+        libpango-1.0-0 \
+        libcairo2 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /root/.cache/ms-playwright
 
@@ -94,7 +112,18 @@ ENV TEAMS_NETNS=teams-ns \
     BROWSER_VIEWPORT_HEIGHT=1080 \
     TEAMS_CAPTURES_DIR=/captures \
     TEAMS_LOGS_DIR=/logs \
-    TEAMS_DATA_DIR=/data
+    TEAMS_DATA_DIR=/data \
+    # VNC / X display (Phase 1). USE_X_DISPLAY=1 starts Xvfb and x11vnc
+    # alongside Chromium. In Phase 1 Chromium stays --headless=new, so
+    # the display is empty but the supervisor learns to manage the new
+    # daemons. Phase 2 wires Chromium to USE_X_DISPLAY.
+    USE_X_DISPLAY=1 \
+    USE_FAKE_MEDIA=1 \
+    VNC_DISPLAY=:99 \
+    VNC_PORT=5900 \
+    VNC_WEB_PORT=6080 \
+    VNC_GEOMETRY=1920x1080x24 \
+    VNC_PASSWORD=
 
 # tini-style signal handling for the supervisor in entrypoint.sh.
 # (playwright base image already has tini; if not, the kernel will

@@ -27,10 +27,36 @@ Commands:
   --speak TEXT              TTS + Web Audio API injection (default path)
   --inject-audio FILE       Web Audio API injection of an existing WAV
   --inject-via-paplay FILE  legacy path: paplay into the virtual_mic sink
+  --prepare                 install init script + reload page; run once
+                            after container deploy / browser restart,
+                            BEFORE the first --speak (see Workflow below)
   --silent-call             verify Chromium + the init script are ready
   --tts TEXT                write TTS to a file (no playback)
   --generate-tone, --generate-silence, --convert, --video-smpte
                             pure file generation
+
+Workflow after container deploy (or browser restart):
+  1. Run  `tool stream --prepare`  ONCE.
+     This installs the RTCPeerConnection-capturing init script
+     (add_init_script for future pages, evaluate for the current
+     page) and reloads the page so the controller runs BEFORE
+     Teams creates any peer connections.
+  2. Navigate to Teams and start the call as usual.
+  3. `tool stream --speak "..."` / `--inject-audio` now work.
+     The init script captures every RTCPeerConnection Teams
+     creates and exposes `window.__teamsSpeak` for track
+     replacement.
+
+Why --prepare is required:
+  Without it, `--speak` returns "no audio senders found" because
+  Teams has already created its RTCPeerConnection objects and the
+  controller's window.RTCPeerConnection override (installed at
+  runtime) only sees connections created AFTER it ran. See
+  `docs/speak-fix-setup.md` for the full diagnosis.
+
+Re-run --prepare only if the browser is restarted (Chromium
+crash + auto-restart) or if a page is hard-reloaded and the
+controller is no longer installed in that page.
 """
 
 from __future__ import annotations
@@ -352,13 +378,52 @@ def _connect_browser():
     return connect()
 
 
+def prepare(reload: bool = True) -> dict:
+    """Install the audio-injector init script.
+
+    Args:
+        reload: If True (default), reload the page after installing so
+            the init script runs from the start and captures every
+            RTCPeerConnection Teams creates. Pass False to install
+            without reloading — use this right before clicking a call
+            or meeting button so Teams UI state is preserved.
+
+    The init script is always registered on the browser context via
+    `ctx.add_init_script()` AND evaluated on the current page, so it
+    survives future navigations even when ``reload=False``.
+    """
+    try:
+        with _connect_browser() as (_, _browser, ctx, page):
+            # Install in browser context for future pages (always).
+            ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
+            # Also install in current page (always).
+            page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
+            message = "Init script installed."
+            if reload:
+                page.reload()
+                page.wait_for_load_state("networkidle", timeout=15000)
+                message += " Page reloaded. Now navigate to Teams and start a call."
+            else:
+                message += " No reload — ready to click call/meeting button."
+            return {
+                "status": "ok",
+                "action": "prepare",
+                "reload": reload,
+                "url": page.url,
+                "message": message,
+            }
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "action": "prepare",
+                "error": f"CDP/playwright error: {e}"}
+
+
 def inject_audio_via_js(host_wav: Path) -> dict:
     """Play a WAV file on the host into the active Teams call via
     Web Audio API + RTCPeerConnection track replacement.
 
     The browser must be on a page with active audio senders (e.g.
-    a Teams call). The first call installs the audio-injector
-    init script in the browser context; subsequent calls reuse it.
+    a Teams call). The init script must have been installed via
+    prepare() before starting the call.
     """
     if not host_wav.exists():
         return {"status": "error", "error": f"file not found: {host_wav}"}
@@ -368,13 +433,11 @@ def inject_audio_via_js(host_wav: Path) -> dict:
     t0 = time.time()
     try:
         with _connect_browser() as (_, _browser, ctx, page):
-            # Install the controller (idempotent).
+            # Ensure the controller is installed (idempotent).
             ctx.add_init_script(AUDIO_INJECTOR_INIT_SCRIPT)
-            # Inject the controller into the *current* page as well
-            # (add_init_script only runs on future page loads). This
-            # is idempotent too.
             page.evaluate(AUDIO_INJECTOR_INIT_SCRIPT)
-            # Speak.
+
+            # Speak (no reload - peer connections should already be captured).
             result = page.evaluate(
                 "async (b64) => await window.__teamsSpeak(b64)",
                 wav_base64,
@@ -385,13 +448,19 @@ def inject_audio_via_js(host_wav: Path) -> dict:
 
     duration_s = time.time() - t0
     if not result.get("ok"):
-        return {"status": "error", "action": "inject_audio_via_js",
-                "file": str(host_wav),
-                "duration_s": round(duration_s, 2),
-                "js_error": result.get("error"),
-                "senders_found": result.get("senders_found"),
-                "live_peer_connections": result.get("live_peer_connections"),
-                "peer_connections": result.get("peer_connections")}
+        error_result = {"status": "error", "action": "inject_audio_via_js",
+                        "file": str(host_wav),
+                        "duration_s": round(duration_s, 2),
+                        "js_error": result.get("error"),
+                        "senders_found": result.get("senders_found"),
+                        "live_peer_connections": result.get("live_peer_connections"),
+                        "peer_connections": result.get("peer_connections")}
+        # If the controller captured zero peer connections, the init
+        # script wasn't installed before the call started. Suggest the
+        # right repair: install without reloading so Teams state survives.
+        if (result.get("peer_connections") or 0) == 0:
+            error_result["hint"] = "Run: tool stream --prepare --no-reload"
+        return error_result
 
     return {"status": "ok", "action": "inject_audio_via_js",
             "file": str(host_wav),
@@ -517,6 +586,16 @@ def main() -> None:
                         "fake mic is disabled.")
     p.add_argument("--keep-file", action="store_true",
                    help="Don't delete the generated TTS WAV after playback (debugging)")
+    p.add_argument("--prepare", action="store_true",
+                   help="Install the audio-injector init script. Pair with "
+                        "--no-reload to skip the page reload (use right before "
+                        "clicking a call/meeting button). Call this BEFORE starting "
+                        "a Teams call so the script captures all RTCPeerConnection "
+                        "instances from the start.")
+    p.add_argument("--no-reload", action="store_true",
+                   help="Skip the page reload when used with --prepare. "
+                        "Use this after `tool browser --url` or SPA navigation "
+                        "so Teams state isn't lost.")
     p.add_argument("--silent-call", action="store_true",
                    help="Verify the virtual mic is set up (pactl info) and return")
 
@@ -542,6 +621,10 @@ def main() -> None:
 
     if args.silent_call:
         print(json.dumps(verify_silent_call(), indent=2))
+        return
+
+    if args.prepare:
+        print(json.dumps(prepare(reload=not args.no_reload), indent=2))
         return
 
     if args.capture_remote:
