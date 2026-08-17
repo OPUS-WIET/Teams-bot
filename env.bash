@@ -42,6 +42,33 @@ export CDP_URL
 export BROWSER_VIEWPORT_WIDTH="${BROWSER_VIEWPORT_WIDTH:-1920}"
 export BROWSER_VIEWPORT_HEIGHT="${BROWSER_VIEWPORT_HEIGHT:-1080}"
 
+# VNC / X display (Phase 1 of docs/vnc-physical-operations.md).
+# USE_X_DISPLAY=1 starts Xvfb + x11vnc inside the container so a
+# human can connect to the running browser. VNC_PASSWORD gates the
+# x11vnc listener (empty = open; set it in .env for any non-LAN use).
+export USE_X_DISPLAY="${USE_X_DISPLAY:-1}"
+export USE_FAKE_MEDIA="${USE_FAKE_MEDIA:-1}"
+export VNC_DISPLAY="${VNC_DISPLAY:-:99}"
+export VNC_PORT="${VNC_PORT:-5900}"
+export VNC_WEB_PORT="${VNC_WEB_PORT:-6080}"
+export VNC_GEOMETRY="${VNC_GEOMETRY:-1920x1080x24}"
+export VNC_PASSWORD="${VNC_PASSWORD:-}"
+
+print_vnc_url() {
+    local host="${1:-localhost}"
+    if [ "$USE_X_DISPLAY" != "1" ]; then
+        echo "VNC disabled (USE_X_DISPLAY=$USE_X_DISPLAY)"
+        return 0
+    fi
+    echo "VNC web viewer (noVNC):  http://${host}:${VNC_WEB_PORT}/vnc.html?autoconnect=1&resize=scale"
+    echo "VNC native URI:          vnc://${host}:${VNC_PORT}"
+    if [ -z "$VNC_PASSWORD" ]; then
+        echo "                          (VNC_PASSWORD is empty — open access)"
+    else
+        echo "                          (VNC_PASSWORD is set — authentication required)"
+    fi
+}
+
 # Persistent directories (default to project-local; override for Docker).
 export TEAMS_CAPTURES_DIR="${TEAMS_CAPTURES_DIR:-$TEAMS_BOT_ROOT/captures}"
 export TEAMS_LOGS_DIR="${TEAMS_LOGS_DIR:-$TEAMS_BOT_ROOT/logs}"
@@ -136,6 +163,13 @@ Global env:
   TEAMS_DATA_DIR          Persistent browser profile (default: ./data)
   BROWSER_VIEWPORT_WIDTH  1920
   BROWSER_VIEWPORT_HEIGHT 1080
+  USE_X_DISPLAY           1 to start Xvfb + x11vnc inside the container (set 0 to disable)
+  USE_FAKE_MEDIA          1 to keep --use-fake-device-for-media-stream (default behaviour)
+  VNC_DISPLAY             Xvfb display number (default :99)
+  VNC_PORT                x11vnc TCP port (default 5900)
+  VNC_WEB_PORT            noVNC web port (default 6080, optional sidecar)
+  VNC_GEOMETRY            Xvfb screen size (default 1920x1080x24)
+  VNC_PASSWORD            x11vnc password (empty = open; set in .env)
 
 Run 'tool <command> --help' for per-command help.
 EOF

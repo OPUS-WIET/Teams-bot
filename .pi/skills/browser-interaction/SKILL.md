@@ -38,6 +38,18 @@ tool capture -o captures/peek.png     # screenshot
 tool map --scan                       # all interactive elements
 ```
 
+**Note about VNC.** The same Chromium is reachable from a human
+mouse and keyboard via VNC / noVNC — the `USE_X_DISPLAY=1` default
+(Phase 2 of `docs/vnc-physical-operations.md`) makes the browser
+render into Xvfb and exposes:
+
+- `http://localhost:6080/vnc.html?autoconnect=1&resize=scale` (noVNC web viewer)
+- `vnc://localhost:5900` (native VNC client)
+
+When a human is connected via VNC **and** you are also issuing
+`tool click`/`tool type`, the two input methods can race. Either
+coordinate with the user or stick to one channel at a time.
+
 ---
 
 ## 2. The tool layer (cheat sheet)

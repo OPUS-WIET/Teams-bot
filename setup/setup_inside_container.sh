@@ -53,6 +53,14 @@ status() {
     echo "=== tshark ==="
     pgrep -af tshark || echo "  no tshark process"
     echo
+    echo "=== Display server (Phase 1 of vnc-physical-operations.md) ==="
+    echo "USE_X_DISPLAY=${USE_X_DISPLAY:-1}  VNC_DISPLAY=${VNC_DISPLAY:-:99}  VNC_PORT=${VNC_PORT:-5900}"
+    pgrep -af Xvfb      || echo "  Xvfb not running"
+    pgrep -af x11vnc    || echo "  x11vnc not running"
+    if [ -n "${VNC_DISPLAY:-:99}" ] && [ -x /usr/bin/xdpyinfo ]; then
+        DISPLAY="${VNC_DISPLAY:-:99}" xdpyinfo 2>/dev/null | head -2 || true
+    fi
+    echo
     echo "=== Captures dir ==="
     ls -lh "${TEAMS_CAPTURES_DIR:-/captures}" 2>/dev/null | head -20 || echo "  empty"
 }

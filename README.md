@@ -87,6 +87,41 @@ tool browser --url https://teams.live.com/v2/
 tool capture -o captures/landing.png
 ```
 
+## Watching the browser with a real mouse
+
+The container runs an Xvfb virtual display + x11vnc + noVNC stack
+(see [`docs/vnc-physical-operations.md`](docs/vnc-physical-operations.md)).
+A human can connect to the **same Chromium** that the `tool` CLI
+drives, with a real mouse and keyboard.
+
+Three ways to connect:
+
+```bash
+# 1. noVNC web viewer — open in any host browser
+http://localhost:6080/vnc.html?autoconnect=1&resize=scale
+
+# 2. Native VNC client (TigerVNC, Remmina, Apple Screen Sharing, etc.)
+vnc://localhost:5900
+#   or: vncviewer localhost:5900
+
+# 3. From the host shell, print all URLs
+source env.bash && print_vnc_url
+```
+
+The CDP tool layer and the VNC viewer share the same browser
+process — anyone in the VNC window sees exactly what `tool capture`
+would screenshot, and clicking in the VNC window is exactly what
+`tool click` does at the CDP level. They can be used side-by-side.
+
+To gate the VNC port with a password, set `VNC_PASSWORD=...` in
+`.env`. Empty value (default) means open access — fine for LAN
+testing, not for anything exposed.
+
+To run the agent without the X display (legacy headless mode),
+set `USE_X_DISPLAY=0` in `.env`. The container will then skip
+Xvfb, x11vnc, and websockify, and Chromium will run with
+`--headless=new` as before.
+
 ## Quick start (dev mode, no Docker)
 
 ```bash

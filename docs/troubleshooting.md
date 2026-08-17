@@ -287,6 +287,99 @@ docker exec teams-agent bash -c "timeout 2 parec --device=virtual_mic.monitor --
 # 0 bytes means Chromium is not playing audio.
 ```
 
+## VNC / X display
+
+The container runs Xvfb + x11vnc + websockify (noVNC) so a human can
+drive the browser with a real mouse and keyboard. See
+[`vnc-physical-operations.md`](vnc-physical-operations.md) for the
+architecture.
+
+### `http://localhost:6080/vnc.html` shows a black/empty display
+
+**Likely cause**: Chromium is running with `--headless=new` (the
+legacy mode), not `--ozone-platform=x11`. The X display is up but
+nothing is rendering into it.
+
+**Diagnose**:
+```bash
+curl -s http://localhost:9222/json/version | grep User-Agent
+# expect: Mozilla/5.0 (X11; Linux x86_64) ... Chrome/131.0.0.0
+# bad:    Mozilla/5.0 (X11; Linux x86_64) ... HeadlessChrome/131.0.0.0
+docker exec teams-agent bash -c 'cat /proc/$(pgrep -f "chrome.*about:blank" | head -1)/environ | tr "\0" "\n" | grep DISPLAY'
+# expect: DISPLAY=:99
+```
+
+**Fix**: in `.env`, set `USE_X_DISPLAY=1` (or unset it; the default
+is 1). Rebuild the image and restart the container.
+
+### `vncviewer localhost:5900` connects but the screen is black
+
+Same as above — the X display is up but nothing is rendering into it.
+Check the Chromium User-Agent and env vars.
+
+### `http://localhost:6080/vnc.html` returns 404
+
+**Likely cause**: websockify is not running, or the `novnc` package
+was not installed in the image.
+
+**Diagnose**:
+```bash
+docker exec teams-agent pgrep -af websockify
+# expect: /usr/bin/python3 /usr/bin/websockify --web=/usr/share/novnc 6080 localhost:5900
+docker exec teams-agent ls -la /usr/share/novnc/vnc.html
+# expect: -rw-r--r-- ... /usr/share/novnc/vnc.html
+docker exec teams-agent tail -20 /logs/novnc.log
+```
+
+**Fix**: if websockify is not running, check `NOVNC_AUTOSTART=1` in
+the environment. If `novnc` is missing, rebuild the image (the
+Dockerfile installs it).
+
+### Browser keyboard input is duplicated or scrambled
+
+**Likely cause**: the VNC client and the CDP `tool type` command are
+both sending key events to the same page. They can race.
+
+**Fix**: pick one input method at a time. Either drive via VNC or
+via `tool`, not both. If you must mix, type into the VNC window and
+let CDP finish before clicking.
+
+### The mouse cursor in VNC is offset from the actual click target
+
+**Likely cause**: the VNC client is scaling the desktop. The agent
+uses a 1920×1080 fixed viewport; if the VNC client rescales to fit
+its window, the click coordinates don't match.
+
+**Fix**: disable scaling in the VNC client (in noVNC, "Resize
+remote desktop" off; in TigerVNC, "View → Scaling → None"). Or use
+`tool capture` for programmatic clicks and only use VNC for visual
+inspection.
+
+### Container rebuild blows away the VNC password
+
+**Likely cause**: `VNC_PASSWORD` is read from the environment at
+container start. The `x11vnc -storepasswd` file at `/root/.vnc/passwd`
+is inside the image, but the password comes from the env var.
+
+**Fix**: set `VNC_PASSWORD=...` in `.env` (or compose env). The
+password is regenerated on each container start.
+
+### `VNC_PASSWORD` is set but x11vnc accepts no password
+
+**Likely cause**: the password file wasn't written because the
+`x11vnc -storepasswd` call failed.
+
+**Diagnose**:
+```bash
+docker exec teams-agent ls -la /root/.vnc/passwd 2>&1
+docker exec teams-agent tail -10 /logs/x11vnc.log
+```
+
+**Fix**: the `start_x11vnc` function in `entrypoint.sh` writes the
+password file before launching x11vnc. If `-storepasswd` fails (e.g.
+environment too short, special characters), x11vnc starts without
+authentication. Use a longer password and avoid special characters.
+
 ## Container / build
 
 ### `docker compose build` fails on `pip install`
