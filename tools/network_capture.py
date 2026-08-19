@@ -40,6 +40,27 @@ CAPTURE_FILTER: str = os.environ.get("TEAMS_CAPTURE_FILTER", "not arp and not ic
 DOCKER_CONTAINER: str = os.environ.get("TEAMS_DOCKER_CONTAINER", "teams-agent")
 DOCKER_EXEC: bool = os.environ.get("DOCKER_EXEC", "1") not in ("0", "false", "no")
 
+# ---------------------------------------------------------------------------
+# K8s / docker-compose mode.
+#
+# TEAMS_DOCKER_MODE=k8s means the tool layer is running against a Helm-
+# deployed StatefulSet on a Kubernetes cluster. In that case:
+#   * on the host:    drive the agent container via `kubectl exec`
+#   * inside a pod:   the agent container is on localhost (intra-pod)
+#
+# TEAMS_DOCKER_MODE=compose (default) means the legacy docker-compose
+# deployment, with the agent reachable via `docker exec` or directly
+# if the veth0-host interface is visible on the host.
+# ---------------------------------------------------------------------------
+DOCKER_MODE:    str = os.environ.get("TEAMS_DOCKER_MODE", "compose")
+K8S_NAMESPACE:  str = os.environ.get("TEAMS_K8S_NAMESPACE", "teams-agent")
+K8S_POD:        str = os.environ.get("TEAMS_K8S_POD", "teams-agent-0")
+
+
+def _in_k8s_pod() -> bool:
+    """Return True when this process is running inside a Kubernetes pod."""
+    return bool(os.environ.get("KUBERNETES_SERVICE_HOST"))
+
 
 def _has_iface(iface: str) -> bool:
     import socket
@@ -64,7 +85,20 @@ def _container_path(host_path: Path) -> Path:
 
 
 def _needs_docker() -> bool:
-    return DOCKER_EXEC and not _has_iface(IFACE)
+    """Return True if we're NOT inside the agent container and need to
+    drive it remotely.
+    
+    Three cases:
+      * Inside any container (compose or k8s): run commands directly.
+      * On host, compose mode, veth visible: run directly.
+      * On host, compose mode, veth hidden: docker-exec the container.
+      * On host, k8s mode: kubectl-exec the pod's agent container.
+    """
+    if _in_k8s_pod():
+        return False
+    if _has_iface(IFACE):
+        return False
+    return DOCKER_EXEC
 
 
 def _container_iface(host_iface: str) -> str:
@@ -77,13 +111,39 @@ def _container_iface(host_iface: str) -> str:
     return os.environ.get("TEAMS_CONTAINER_IFACE", "eth0")
 
 
+def _exec_prefix() -> list[str]:
+    """Return the cmd prefix for foreground commands that should run
+    inside the agent container. Used for read-only queries (status, ls, cat).
+    """
+    if DOCKER_MODE == "k8s":
+        return ["kubectl", "exec", "-n", K8S_NAMESPACE, K8S_POD, "-c", "agent", "--"]
+    return ["docker", "exec", "-i", DOCKER_CONTAINER]
+
+
+def _exec_prefix_detached() -> list[str]:
+    """Return the cmd prefix for background commands that should run
+    inside the agent container. The launching subprocess can return;
+    the agent-side process keeps running in the container/pod.
+    """
+    if DOCKER_MODE == "k8s":
+        # No -d flag in kubectl exec. We launch in a Popen subprocess
+        # and the bash process inside the pod stays alive because
+        # bash waits for the backgrounded tshark. After a few seconds
+        # we disconnect (kill the local kubectl) and the agent-side
+        # process keeps running.
+        return ["kubectl", "exec", "-n", K8S_NAMESPACE, K8S_POD, "-c", "agent", "--"]
+    return ["docker", "exec", "-d", DOCKER_CONTAINER]
+
+
 def _maybe_docker_exec(cmd: list[str]) -> list[str]:
-    """If we should run via docker exec, wrap cmd; else return as-is."""
-    if not DOCKER_EXEC:
+    """If we should run via remote exec, wrap cmd; else return as-is.
+    
+    Kept for backwards compatibility with code paths that just want
+    a synchronous exec. New code should use _exec_prefix() directly.
+    """
+    if not _needs_docker():
         return cmd
-    if _has_iface(IFACE):
-        return cmd  # we're inside the container, run directly
-    return ["docker", "exec", "-i", DOCKER_CONTAINER, *cmd]
+    return _exec_prefix() + cmd
 
 
 def _tshark() -> str:
@@ -158,33 +218,43 @@ def start(args: argparse.Namespace) -> dict:
         )
         try:
             proc = subprocess.Popen(
-                ["docker", "exec", "-d", DOCKER_CONTAINER,
-                 "bash", "-c", bash_cmd],
+                _exec_prefix_detached() + ["bash", "-c", bash_cmd],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
         except FileNotFoundError as e:
-            return {"status": "error", "error": f"docker not found ({e})"}
+            cmd_name = "kubectl" if DOCKER_MODE == "k8s" else "docker"
+            return {"status": "error", "error": f"{cmd_name} not found ({e})"}
         except OSError as e:
             return {"status": "error", "error": f"failed to start tshark: {e}"}
 
-        # The `docker exec -d` (daemon) form returns immediately. Give
-        # the container a moment to actually launch tshark and write
-        # the pid file.
-        time.sleep(1.0)
-        # Verify it actually started.
-        rc = subprocess.run(
-            ["docker", "exec", DOCKER_CONTAINER,
-             "test", "-f", str(_container_path(pid_path))],
-            capture_output=True,
-        )
-        if rc.returncode != 0:
+        # Wait for the agent-side process to write the pid file. For
+        # docker exec -d this is sub-second; for kubectl exec it can
+        # take a couple of seconds because kubectl exec stays
+        # connected until the bash process exits (and bash waits for
+        # the backgrounded tshark).
+        container_pid_path = _container_path(pid_path)
+        for _ in range(30):
+            time.sleep(0.5)
+            rc = subprocess.run(
+                _exec_prefix() + ["test", "-f", str(container_pid_path)],
+                capture_output=True, timeout=10,
+            )
+            if rc.returncode == 0:
+                break
+        else:
+            # Pid file never appeared — kill the launcher if it's
+            # still around and bail.
+            try:
+                proc.kill()
+            except OSError:
+                pass
             return {"status": "error",
                     "error": "tshark did not start inside the container"}
+
         # Read the pid that was written.
         rc = subprocess.run(
-            ["docker", "exec", DOCKER_CONTAINER,
-             "cat", str(_container_path(pid_path))],
-            capture_output=True, text=True,
+            _exec_prefix() + ["cat", str(container_pid_path)],
+            capture_output=True, text=True, timeout=10,
         )
         try:
             real_pid = int(rc.stdout.strip())
@@ -269,12 +339,12 @@ def stop(args: argparse.Namespace) -> dict:
 
 def stop_via_docker(session: str) -> dict:
     """When running on the host, ask the container to stop the capture."""
-    if not DOCKER_EXEC or _has_iface(IFACE):
+    if not _needs_docker():
         return stop(argparse.Namespace(session=session))
     # Find the pid file inside the container.
     rc = subprocess.run(
-        ["docker", "exec", DOCKER_CONTAINER,
-         "bash", "-c", f"test -f /captures/{session}.pid && cat /captures/{session}.pid"],
+        _exec_prefix() + ["bash", "-c",
+                           f"test -f /captures/{session}.pid && cat /captures/{session}.pid"],
         capture_output=True, text=True,
     )
     if rc.returncode != 0 or not rc.stdout.strip():
@@ -283,14 +353,13 @@ def stop_via_docker(session: str) -> dict:
         pid = int(rc.stdout.strip())
     except ValueError:
         return {"status": "error", "error": "could not parse pid in container"}
-    # Send SIGTERM via nsenter-less approach: docker exec kill.
+    # Send SIGTERM via nsenter-less approach: docker/kubectl exec kill.
     subprocess.run(
-        ["docker", "exec", DOCKER_CONTAINER, "kill", str(pid)],
+        _exec_prefix() + ["kill", str(pid)],
         capture_output=True,
     )
     subprocess.run(
-        ["docker", "exec", DOCKER_CONTAINER,
-         "rm", "-f", f"/captures/{session}.pid"],
+        _exec_prefix() + ["rm", "-f", f"/captures/{session}.pid"],
         capture_output=True,
     )
     return {"status": "ok", "action": "stop", "session": session,
@@ -324,19 +393,19 @@ def status(args: argparse.Namespace) -> dict:
 def status_via_docker() -> dict:
     """List active captures in the container when running on the host."""
     rc = subprocess.run(
-        ["docker", "exec", DOCKER_CONTAINER, "bash", "-c",
-         "ls /captures/*.pid 2>/dev/null || true"],
+        _exec_prefix() + ["bash", "-c",
+                           "ls /captures/*.pid 2>/dev/null || true"],
         capture_output=True, text=True,
     )
     pid_files = [line.strip() for line in rc.stdout.splitlines() if line.strip()]
     if not pid_files:
         return {"status": "ok", "captures": [], "interface": IFACE,
-                "note": "queried via docker exec"}
+                "note": f"queried via {('kubectl' if DOCKER_MODE == 'k8s' else 'docker')} exec"}
     out = []
     for p in pid_files:
         session = Path(p).stem
         rc2 = subprocess.run(
-            ["docker", "exec", DOCKER_CONTAINER, "cat", p],
+            _exec_prefix() + ["cat", p],
             capture_output=True, text=True,
         )
         try:
@@ -346,8 +415,7 @@ def status_via_docker() -> dict:
             pid = None
             running = False
         rc3 = subprocess.run(
-            ["docker", "exec", DOCKER_CONTAINER,
-             "stat", "-c", "%s", f"/captures/{session}.pcap"],
+            _exec_prefix() + ["stat", "-c", "%s", f"/captures/{session}.pcap"],
             capture_output=True, text=True,
         )
         size = int(rc3.stdout.strip()) if rc3.returncode == 0 else 0

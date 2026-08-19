@@ -23,6 +23,44 @@ PROFILE_DIR="${TEAMS_DATA_DIR:-/data}/chromium-profile"
 LOG_DIR="${TEAMS_LOGS_DIR:-/logs}"
 CAPTURE_DIR="${TEAMS_CAPTURES_DIR:-/captures}"
 
+# XDG_RUNTIME_DIR: PulseAudio expects a writable runtime directory for
+# its socket and state files. Docker-compose sets this to /run/user/0
+# via the container's user setup, but K8s pods default to /tmp (or have
+# it unset entirely). Falling back to /tmp keeps pulseaudio functional
+# in both environments.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+mkdir -p "$XDG_RUNTIME_DIR/pulse" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
+# Per-pair credentials (Phase P6).
+#
+# When the chart deploys with creds.perPair[] populated, every pod gets
+# a projected volume at /etc/pair-secrets/ with subdirectories named
+# after each pair (e.g. /etc/pair-secrets/teams-agent-0/, ...). This pod's
+# directory is at $PAIR_SECRETS_DIR (= /etc/pair-secrets/$HOSTNAME).
+# The three files inside (TEAMS_EMAIL, TEAMS_PASSWORD, OPENAI_API_KEY)
+# override anything the envFrom pulled from the shared Secret, so this
+# pod ends up logging in with this pair's specific credentials.
+#
+# If the directory doesn't exist (single-account mode), we do nothing
+# and the envFrom-provided credentials remain in effect.
+# ---------------------------------------------------------------------------
+if [ -n "${HOSTNAME:-}" ] && [ -d "/etc/pair-secrets/$HOSTNAME" ]; then
+    PAIR_SECRETS_DIR="/etc/pair-secrets/$HOSTNAME"
+    if [ -f "$PAIR_SECRETS_DIR/TEAMS_EMAIL" ]; then
+        export TEAMS_EMAIL="$(cat "$PAIR_SECRETS_DIR/TEAMS_EMAIL")"
+        echo "[entrypoint] loaded per-pair TEAMS_EMAIL from $PAIR_SECRETS_DIR"
+    fi
+    if [ -f "$PAIR_SECRETS_DIR/TEAMS_PASSWORD" ]; then
+        export TEAMS_PASSWORD="$(cat "$PAIR_SECRETS_DIR/TEAMS_PASSWORD")"
+        echo "[entrypoint] loaded per-pair TEAMS_PASSWORD from $PAIR_SECRETS_DIR"
+    fi
+    if [ -f "$PAIR_SECRETS_DIR/OPENAI_API_KEY" ]; then
+        export OPENAI_API_KEY="$(cat "$PAIR_SECRETS_DIR/OPENAI_API_KEY")"
+        echo "[entrypoint] loaded per-pair OPENAI_API_KEY from $PAIR_SECRETS_DIR"
+    fi
+fi
+
 # Listener (capture-system mode) configuration. The listener uses
 # PulseAudio's `parec` on virtual_mic.monitor, pipes PCM through
 # webrtcvad+Vosk, and writes transcripts to /data/transcripts/.
@@ -55,10 +93,11 @@ VNC_GEOMETRY="${VNC_GEOMETRY:-1920x1080x24}"
 VNC_PASSWORD="${VNC_PASSWORD:-}"
 
 # noVNC web viewer (Phase 3). When NOVNC_AUTOSTART=1 the supervisor
-# starts websockify on $VNC_WEB_PORT, serving the noVNC HTML files
-# from /usr/share/novnc and proxying WebSocket traffic to the local
-# x11vnc. Set NOVNC_AUTOSTART=0 to disable the web viewer (native
-# VNC clients at vnc://localhost:5900 still work).
+# starts the noVNC bridge (tools/novnc_server.py) on $VNC_WEB_PORT,
+# serving the noVNC HTML files from /usr/share/novnc and bridging
+# WebSocket traffic to the local x11vnc on $VNC_PORT. Set
+# NOVNC_AUTOSTART=0 to disable the web viewer (native VNC clients at
+# vnc://localhost:5900 still work).
 NOVNC_AUTOSTART="${NOVNC_AUTOSTART:-1}"
 NOVNC_WEB_DIR="${NOVNC_WEB_DIR:-/usr/share/novnc}"
 
@@ -102,52 +141,49 @@ fi
 log "using chromium at $CHROMIUM_BIN"
 
 # ---------------------------------------------------------------------------
-# 2. Bring up a veth pair (just to have a stable interface name for
-#    tshark). Both ends live in the container's main netns; this is
-#    not isolation, just a named capture point.
+# 2. (Veth-pair capture point removed.)
+#
+#    Originally this section created a veth pair (veth0-teams <-> veth0-host)
+#    and captured on the host side, with Chromium confined to a netns on
+#    the teams side. That worked when `unshare -n` succeeded.
+#
+#    In K8s + Docker the default seccomp profile blocks
+#    `unshare(CLONE_NEWNET)`, so the netns step silently fails — Chromium
+#    ends up in the main netns using eth0, while tshark on veth0-host
+#    captures nothing. We now capture on the actual default-route
+#    interface in start_tshark() below. See AGENTS.md for the design
+#    rationale and the docker-compose path that still uses a veth pair.
+#
+#    $IFACE_INSIDE / $IFACE_OUTSIDE are kept as variables for backwards
+#    compatibility with the log messages in start_tshark(), but no veth
+#    pair is created.
 # ---------------------------------------------------------------------------
-if ! ip link show "$IFACE_OUTSIDE" >/dev/null 2>&1; then
-    log "creating veth pair $IFACE_INSIDE <-> $IFACE_OUTSIDE"
-    ip link add "$IFACE_INSIDE" type veth peer name "$IFACE_OUTSIDE" 2>>"$LOG_DIR/entrypoint.log" || \
-        log "veth create failed (continuing — will capture on main iface)"
-    ip link set "$IFACE_INSIDE" up 2>/dev/null || true
-    ip link set "$IFACE_OUTSIDE" up 2>/dev/null || true
-    ip addr add 10.200.200.1/24 dev "$IFACE_INSIDE" 2>/dev/null || true
-    ip addr add 10.200.200.2/24 dev "$IFACE_OUTSIDE" 2>/dev/null || true
-fi
 
 # ---------------------------------------------------------------------------
 # 3. Set up PulseAudio virtual microphone.
-#    We create a null-sink named "virtual_mic" whose monitor source
-#    is what Chromium will see as a real microphone. Audio is injected
-#    into the sink via `paplay` (see tools/stream.py --speak / --inject-audio).
+#    The configuration files in /etc/pulse/daemon.conf.d/ and
+#    /etc/pulse/default.pa.d/ are baked into the image by Dockerfile
+#    (see docker/pulse/). They define:
+#      - daemon.conf.d/teams.conf          — run-as-root, no idle exit, no shm
+#      - default.pa.d/teams-virtual-mic.pa — null-sink `virtual_mic`,
+#                                            set as default source/sink
+#    Chromium sees the monitor source of `virtual_mic` as a real
+#    microphone. Audio is injected via `paplay` (see tools/stream.py
+#    --speak / --inject-audio).
 # ---------------------------------------------------------------------------
 PULSE_PID=""
 
-write_pulse_config() {
-    mkdir -p /etc/pulse/daemon.conf.d /etc/pulse/default.pa.d
-
-    # Allow running PulseAudio as root (we are root in this container)
-    # and never exit on idle (no clients = idle in PA's view).
-    cat > /etc/pulse/daemon.conf.d/teams.conf <<'EOF'
-allow-root = yes
-exit-idle-time = -1
-enable-shm = false
-EOF
-
-    # Load the null-sink and set its monitor as the default source.
-    # This file is included by the system default.pa at startup.
-    cat > /etc/pulse/default.pa.d/teams-virtual-mic.pa <<'EOF'
-# Teams virtual microphone
-load-module module-null-sink sink_name=virtual_mic sink_properties=device.description="Teams_Virtual_Mic"
-set-default-source virtual_mic.monitor
-set-default-sink virtual_mic
-EOF
-}
+# Assert that the baked-in PulseAudio config is actually present.
+# Fail fast at startup if the image was built incorrectly, rather
+# than letting pulseaudio refuse to start with a cryptic error.
+if [ ! -f /etc/pulse/daemon.conf.d/teams.conf ] \
+   || [ ! -f /etc/pulse/default.pa.d/teams-virtual-mic.pa ]; then
+    log "FATAL: /etc/pulse/{daemon.conf.d/teams.conf,default.pa.d/teams-virtual-mic.pa} not present."
+    log "       The image must be rebuilt with the docker/pulse/ files COPYed in."
+    exit 1
+fi
 
 start_pulseaudio() {
-    write_pulse_config
-
     log "starting pulseaudio (dummy mode, no /dev/snd)"
     pulseaudio --daemonize --system=false --exit-idle-time=-1 --disable-shm \
         > "$LOG_DIR/pulseaudio.stdout.log" 2> "$LOG_DIR/pulseaudio.stderr.log"
@@ -296,7 +332,7 @@ cleanup() {
     pkill -f 'tools/listener.py'      2>/dev/null || true
     pkill -x xvfb    2>/dev/null || true
     pkill -x x11vnc  2>/dev/null || true
-    pkill -x websockify 2>/dev/null || true
+    pkill -f 'tools/novnc_server.py' 2>/dev/null || true
     exit 0
 }
 trap cleanup SIGTERM SIGINT
@@ -324,7 +360,7 @@ start_forwarder() {
 }
 
 start_tshark() {
-    log "starting tshark on $IFACE_OUTSIDE"
+    log "starting tshark on default-route interface"
     # Clean up any stale .pid files from previous runs. The old tshark
     # processes are gone but the supervisor used to leave their pid
     # files behind.
@@ -332,14 +368,14 @@ start_tshark() {
 
     SESSION="teams_$(date +%Y%m%d_%H%M%S)"
     PCAP="$CAPTURE_DIR/${SESSION}.pcap"
-    # We dropped the netns plan, so Chromium's traffic goes out on the
-    # container's default-route interface. If $IFACE_OUTSIDE isn't
-    # usable, pick the default route's iface.
-    CAP_IFACE="$IFACE_OUTSIDE"
-    if ! ip link show "$CAP_IFACE" >/dev/null 2>&1 \
-       || [ -z "$(ip -br addr show "$CAP_IFACE" 2>/dev/null | awk '{print $3}')" ]; then
-        CAP_IFACE=$(ip route | awk '/default/ {print $5; exit}')
-    fi
+    # Always capture on the default-route interface. In K8s + Docker the
+    # netns plan doesn't work (seccomp blocks `unshare -n`), so the veth
+    # pair is unused and Chromium's real Teams traffic flows through the
+    # default-route interface (eth0). The previous fallback that picked
+    # `veth0-host` only fired when the veth pair was *missing*, but on
+    # K8s the pair was created successfully and just sat empty, so the
+    # fallback never kicked in. See AGENTS.md for details.
+    CAP_IFACE=$(ip route | awk '/default/ {print $5; exit}')
     if [ -z "$CAP_IFACE" ] || ! ip link show "$CAP_IFACE" >/dev/null 2>&1; then
         CAP_IFACE="any"
     fi
@@ -467,9 +503,30 @@ start_x11vnc() {
     #      is the child process, which we discover via pgrep below.
     # -forever: keep listening after the first client disconnects.
     # -shared: allow multiple clients simultaneously.
+    # -threads: assume the Xlib / X server is thread-safe; spawn a
+    #           thread per client. Without this, x11vnc runs
+    #           single-threaded and the libvncserver event loop
+    #           starves on a busy X server (Xvfb + Chromium), so
+    #           clients connect (Recv-Q accumulates) but never get
+    #           RFB responses. This was the underlying cause of the
+    #           "noVNC keeps loading" symptom.
+    # -noxdamage: avoid X DAMAGE polling. On Xvfb, X DAMAGE hints make
+    #             x11vnc spin at 70-80% CPU and starve the libvncserver
+    #             event loop. The slower poll-based fallback is fine
+    #             for our 1920x1080 framebuffer.
+    # -nowf: disable wireframing (cosmetic optimization; reduces CPU).
     # -o: write the x11vnc log to a file we can read from the host.
+    #
+    # NOTE: We deliberately do NOT pass -httpdir here. x11vnc's
+    # built-in HTTP server (libvncserver's https-none.c) has
+    # multi-client hangs in the version shipping in Ubuntu 22.04
+    # (Recv-Q accumulates but no response is ever written). The
+    # noVNC web UI is served by tools/novnc_server.py on
+    # $VNC_WEB_PORT (6080) instead, which proxies WebSocket traffic
+    # to x11vnc on $VNC_PORT (5900).
     x11vnc -display "${VNC_DISPLAY}" -rfbport "${VNC_PORT}" \
-           -forever -shared -bg -o "$LOG_DIR/x11vnc.log" \
+           -forever -shared -threads -noxdamage -nowf -bg \
+           -o "$LOG_DIR/x11vnc.log" \
            "${passwd_args[@]}" \
         > /dev/null 2>&1 || true
     # pgrep -x matches the exact name "x11vnc". The parent (-bg) exits
@@ -485,11 +542,21 @@ start_x11vnc() {
 # ---------------------------------------------------------------------------
 # 5c. noVNC web viewer (Phase 3 of docs/vnc-physical-operations.md).
 #
-# Starts websockify inside the agent container, serving the noVNC
-# web UI from /usr/share/novnc and proxying WebSocket traffic to the
-# local x11vnc on $VNC_PORT. The user opens
+# Starts a small Python HTTP + WebSocket server (tools/novnc_server.py)
+# that serves the noVNC HTML from $NOVNC_WEB_DIR and bridges WebSocket
+# traffic to the local x11vnc on $VNC_PORT. The user opens
 # http://localhost:6080/vnc.html?autoconnect=1 in a host browser and
 # interacts with the running Chromium via mouse and keyboard.
+#
+# Why a custom Python script instead of `websockify` (the historical
+# choice)? websockify 0.10.0 (the version shipped in Ubuntu 22.04 via
+# python3-websockify) has a bug in its HTTP-upgrade handling that
+# causes x11vnc to log "webSocketsHandshake: unknown connection
+# error" and reject every connection; the browser's noVNC JS then
+# retries forever (the "keeps connecting, never connects" symptom).
+# Our script uses the well-tested `websockets` + `aiohttp` libraries
+# (already installed via requirements.txt) and does the WSS<->TCP
+# framing itself, which sidesteps the bug.
 # ---------------------------------------------------------------------------
 start_novnc() {
     if [ "$NOVNC_AUTOSTART" != "1" ]; then
@@ -502,20 +569,23 @@ start_novnc() {
         NOVNC_PID=""
         return 1
     fi
-    log "starting websockify on :${VNC_WEB_PORT} -> localhost:${VNC_PORT} (web=$NOVNC_WEB_DIR)"
-    # websockify: <web-dir> <listen-port> <target-host:port>
+    log "starting novnc_server on :${VNC_WEB_PORT} -> 127.0.0.1:${VNC_PORT} (web=$NOVNC_WEB_DIR)"
+    # novnc_server.py: <web-dir> <listen-port> <target-host:port>
     # listens on 0.0.0.0:<listen-port>, serves static files from <web-dir>,
     # and proxies WebSocket traffic to <target-host:port>.
-    websockify --web="${NOVNC_WEB_DIR}" "${VNC_WEB_PORT}" "localhost:${VNC_PORT}" \
+    NOVNC_WEB_DIR="$NOVNC_WEB_DIR" \
+    VNC_WEB_PORT="$VNC_WEB_PORT" \
+    VNC_PORT="$VNC_PORT" \
+        python3 /app/tools/novnc_server.py \
         > "$LOG_DIR/novnc.log" 2>&1 &
     NOVNC_PID=$!
     sleep 1
     if ! kill -0 "$NOVNC_PID" 2>/dev/null; then
-        log "WARNING: websockify died within 1s; check $LOG_DIR/novnc.log"
+        log "WARNING: novnc_server died within 1s; check $LOG_DIR/novnc.log"
         NOVNC_PID=""
         return 1
     fi
-    log "websockify pid $NOVNC_PID on :${VNC_WEB_PORT}"
+    log "novnc_server pid $NOVNC_PID on :${VNC_WEB_PORT}"
 }
 
 # Start Xvfb + x11vnc BEFORE Chromium so $DISPLAY is set when
@@ -531,8 +601,9 @@ start_forwarder
 sleep 1
 start_tshark
 start_listener
-# noVNC web viewer (Phase 3). Operates on the websockify process
-# independent of USE_X_DISPLAY — both can be on or off.
+# noVNC web viewer (custom aiohttp + websockets bridge, see
+# start_novnc function comment). Operates independently of
+# USE_X_DISPLAY — both can be on or off.
 start_novnc
 
 log "supervisor running (chromium=$CHROMIUM_PID forwarder=$FORWARDER_PID tshark=$TSHARK_PID listener=$LISTENER_PID xvfb=$XVFB_PID x11vnc=$X11VNC_PID novnc=$NOVNC_PID)"
@@ -568,7 +639,7 @@ while true; do
         fi
     fi
     if [ -n "$NOVNC_PID" ] && ! kill -0 "$NOVNC_PID" 2>/dev/null; then
-        log "websockify (novnc) died; restarting"
+        log "novnc_server died; restarting"
         start_novnc || true
     fi
     sleep 5

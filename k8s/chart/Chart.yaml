@@ -1,0 +1,23 @@
+apiVersion: v2
+name: teams-agent
+description: |
+  Scalable Microsoft Teams browser agent. Each replica is one
+  independent (agent + management) pair: a Chromium browser with
+  PulseAudio virtual mic + tshark capture, paired with a Pi coding
+  agent container that drives it via CDP over localhost.
+
+  Sized for `pairs.replicas: N` independent pairs (e.g. 5 ⇒ 5 pods
+  with 5 separate Teams logins, 5 separate Chrome profiles, 5
+  separate CDP/VNC endpoints).
+
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - teams
+  - browser
+  - cdp
+  - automation
+home: https://github.com/earendil-works/teams-agent
+sources:
+  - https://github.com/earendil-works/teams-agent

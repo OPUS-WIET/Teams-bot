@@ -1,0 +1,41 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "teams-agent.fullname" . }}-config
+  namespace: {{ include "teams-agent.namespace" . }}
+  labels:
+    {{- include "teams-agent.labels" . | nindent 4 }}
+data:
+  # All values rendered into env-var-friendly keys (uppercase + underscores).
+  # Mounted as envFrom on both containers.
+
+  # tshark BPF filter.
+  TEAMS_CAPTURE_FILTER:     {{ .Values.capture.filter | quote }}
+
+  # VNC / noVNC settings. The entrypoint checks for "1"/"0" specifically,
+  # not the YAML boolean "true"/"false". ConfigMap data values are
+  # always strings, so we quote the rendered digits.
+  USE_X_DISPLAY:            {{ if .Values.display.enabled }}"1"{{ else }}"0"{{ end }}
+  VNC_DISPLAY:              ":99"
+  VNC_PORT:                 "5900"
+  VNC_WEB_PORT:             "6080"
+  VNC_GEOMETRY:             "1920x1080x24"
+  VNC_PASSWORD:             {{ .Values.display.vncPassword | quote }}
+
+  # Listener (capture-system mode).
+  LISTENER_AUTOSTART:       {{ if .Values.listener.autostart }}"1"{{ else }}"0"{{ end }}
+  LISTENER_VOSK_MODEL:      {{ .Values.listener.voskModel | quote }}
+  LISTENER_VAD_MODE:        {{ .Values.listener.vadMode | quote }}
+  LISTENER_SINK_MONITOR:    {{ .Values.listener.sinkMonitor | quote }}
+
+  # Browser viewport — fixed at 1920x1080 to match the team's CDP tools.
+  BROWSER_VIEWPORT_WIDTH:   "1920"
+  BROWSER_VIEWPORT_HEIGHT:  "1080"
+
+  # CDP port numbers — both containers agree on these.
+  CDP_PORT:                 "9222"
+  CDP_INTERNAL_PORT:        "9223"
+
+  # OpenAI / Anthropic keys come from the Secret (not the ConfigMap),
+  # but we keep the agent.yaml location configurable here.
+  AGENT_CONFIG_PATH:        "/app/config/agent.yaml"

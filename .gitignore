@@ -16,6 +16,7 @@ venv-*/
 .env
 .env.local
 .env.*.local
+k8s/.env.creds
 *.pem
 *.key
 

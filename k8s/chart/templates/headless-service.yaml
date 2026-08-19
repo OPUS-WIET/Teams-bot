@@ -1,0 +1,26 @@
+# Headless Service for stable per-pod DNS.
+# Each pod gets:  teams-agent-<N>.teams-agent.<ns>.svc.cluster.local
+# This is what cross-pair addressing (or external tooling that knows
+# the pod name) uses. The CDP NodePort Services for external access
+# are rendered by Phase P3.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "teams-agent.fullname" . }}
+  namespace: {{ include "teams-agent.namespace" . }}
+  labels:
+    {{- include "teams-agent.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "teams-agent.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: cdp
+      port: 9222
+      targetPort: cdp
+    - name: vnc
+      port: 5900
+      targetPort: vnc
+    - name: novnc
+      port: 6080
+      targetPort: novnc

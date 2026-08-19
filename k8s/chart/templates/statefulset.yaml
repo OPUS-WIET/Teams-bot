@@ -1,0 +1,298 @@
+# StatefulSet for the teams-agent workload.
+#
+# Each replica is one Pod with TWO containers:
+#   - agent:      Chromium + Xvfb + x11vnc + noVNC + PulseAudio + tshark
+#   - management: Pi coding agent + `tool` CLI
+# They share a network namespace (same Pod) and talk via localhost:9222.
+#
+# The chart deploys N independent pairs (pairs.replicas). Each pair
+# has stable identity (teams-agent-0, teams-agent-1, ...) and three
+# per-pod PVCs (data, logs, captures) declared via volumeClaimTemplates.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "teams-agent.fullname" . }}
+  namespace: {{ include "teams-agent.namespace" . }}
+  labels:
+    {{- include "teams-agent.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "teams-agent.fullname" . }}
+  replicas: {{ .Values.pairs.replicas }}
+  selector:
+    matchLabels:
+      {{- include "teams-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "teams-agent.selectorLabels" . | nindent 8 }}
+        {{- include "teams-agent.pairLabel" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Make the in-pod Chromium reachable via the container's
+        # host network namespace — wait, no. We use pod-level ports.
+        # This annotation is a placeholder for future in-cluster
+        # registry pull-through; kept here for completeness.
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "teams-agent.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 30
+
+      # The agent container needs NET_ADMIN to create the veth pair
+      # that tshark captures on (the entrypoint falls back to eth0 if
+      # the pair can't be created, but try the proper path first).
+      # Note: capabilities live on the container (below), not at the
+      # pod level — K8s rejects capabilities at the pod level.
+      securityContext:
+        runAsNonRoot: false   # entrypoint needs root for /etc/pulse and tshark
+
+      # Spread pairs across nodes when more than one node exists.
+      {{- if and .Values.scheduling.podAntiAffinity (gt (int .Values.pairs.replicas) 1) }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "teams-agent.selectorLabels" . | nindent 20 }}
+      {{- end }}
+
+      # Optional nodeSelector / tolerations from values.
+      {{- with .Values.scheduling.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.scheduling.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      # Image pull secrets — used for private registries.
+      {{- with concat (.Values.pairs.image.pullSecrets | default list) (.Values.imagePullSecrets | default list) }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      # -----------------------------------------------------------------
+      # CONTAINERS
+      # -----------------------------------------------------------------
+      containers:
+
+        # ---- agent (Chromium + tshark + PulseAudio + X11 + noVNC) ----
+        - name: agent
+          image: "{{ .Values.pairs.image.agent }}:{{ .Values.pairs.image.tag }}"
+          imagePullPolicy: {{ .Values.pairs.image.pullPolicy }}
+          securityContext:
+            capabilities:
+              add:  ["NET_ADMIN", "NET_RAW"]
+              drop: ["ALL"]
+          ports:
+            - name: cdp
+              containerPort: 9222
+              protocol: TCP
+            - name: cdp-internal
+              containerPort: 9223
+              protocol: TCP
+            - name: vnc
+              containerPort: 5900
+              protocol: TCP
+            - name: novnc
+              containerPort: 6080
+              protocol: TCP
+          env:
+            # Non-secret config from the ConfigMap.
+            - name: TEAMS_NETNS
+              value: "teams-ns"
+            # Per-pod identity. Downward API gives us the pod name and
+            # namespace without needing to plumb them through env manually.
+            - name: AGENT_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          envFrom:
+            - configMapRef:
+                name: {{ include "teams-agent.fullname" . }}-config
+            {{- if eq (len .Values.creds.perPair) 0 }}
+            - secretRef:
+                name: {{ include "teams-agent.fullname" . }}-creds
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources.agent | nindent 12 }}
+          # Readiness: the CDP forwarder should respond with browser
+          # JSON once Chromium is up. Initial delay is generous because
+          # Chromium cold-start on the Playwright image takes a while.
+          readinessProbe:
+            httpGet:
+              path: /json/version
+              port: cdp
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /json/version
+              port: cdp
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /logs
+            - name: captures
+              mountPath: /captures
+            - name: pulse-runtime
+              mountPath: /tmp/pulse
+            - name: x11-runtime
+              mountPath: /tmp/.X11-unix
+            - name: home-runtime
+              mountPath: /root
+            {{- if gt (len .Values.creds.perPair) 0 }}
+            - name: pair-secrets
+              mountPath: /etc/pair-secrets
+              readOnly: true
+            {{- end }}
+
+        # ---- management (Pi coding agent + tool CLI) ----
+        - name: management
+          image: "{{ .Values.pairs.image.management }}:{{ .Values.pairs.image.tag }}"
+          imagePullPolicy: {{ .Values.pairs.image.pullPolicy }}
+          securityContext:
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # The Pi agent talks to the in-pod Chromium via localhost.
+            - name: CDP_URL
+              value: "http://localhost:9222"
+            # Tell the tool layer this is K8s mode (not docker-compose).
+            - name: TEAMS_DOCKER_MODE
+              value: "k8s"
+            - name: TEAMS_K8S_POD
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: TEAMS_K8S_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            # Backwards-compatible: tools that key off TEAMS_DOCKER_CONTAINER
+            # get the pod name (matches the docker-compose `container_name`).
+            - name: TEAMS_DOCKER_CONTAINER
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            # Per-pod identity.
+            - name: AGENT_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          envFrom:
+            - configMapRef:
+                name: {{ include "teams-agent.fullname" . }}-config
+            {{- if eq (len .Values.creds.perPair) 0 }}
+            - secretRef:
+                name: {{ include "teams-agent.fullname" . }}-creds
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources.management | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: logs
+              mountPath: /logs
+            - name: captures
+              mountPath: /captures
+            - name: home-runtime
+              mountPath: /root
+            {{- if gt (len .Values.creds.perPair) 0 }}
+            - name: pair-secrets
+              mountPath: /etc/pair-secrets
+              readOnly: true
+            {{- end }}
+
+      # -----------------------------------------------------------------
+      # POD-LEVEL VOLUMES (emptyDirs shared by both containers)
+      # -----------------------------------------------------------------
+      volumes:
+        - name: pulse-runtime
+          emptyDir: {}
+        - name: x11-runtime
+          emptyDir: {}
+        - name: home-runtime
+          emptyDir: {}
+
+        # Per-pair credentials. Phase P6: when creds.perPair is
+        # populated, the chart renders N per-pair Secrets and we
+        # project ALL of them at /etc/pair-secrets/<release>-<idx>/.
+        # entrypoint.sh reads /etc/pair-secrets/$HOSTNAME/{TEAMS_EMAIL,
+        # TEAMS_PASSWORD, OPENAI_API_KEY} to pick the right pair's
+        # credentials. When creds.perPair is empty, this is a no-op
+        # (the shared Secret above is the source of truth).
+        #
+        # The `items` + `path:` mapping is required: by default each
+        # projected Secret's keys land at the volume root, but we
+        # want one subdirectory per pair so each pod can find its own.
+        {{- $fullname := include "teams-agent.fullname" . }}
+        {{- $perPairLen := len .Values.creds.perPair }}
+        {{- if gt $perPairLen 0 }}
+        - name: pair-secrets
+          projected:
+            sources:
+              {{- range $i, $_ := until (int .Values.pairs.replicas) }}
+              - secret:
+                  name: {{ $fullname }}-{{ $i }}-creds
+                  items:
+                    - key: TEAMS_EMAIL
+                      path: {{ $fullname }}-{{ $i }}/TEAMS_EMAIL
+                    - key: TEAMS_PASSWORD
+                      path: {{ $fullname }}-{{ $i }}/TEAMS_PASSWORD
+                    - key: OPENAI_API_KEY
+                      path: {{ $fullname }}-{{ $i }}/OPENAI_API_KEY
+              {{- end }}
+            defaultMode: 0400
+        {{- end }}
+
+  # ---------------------------------------------------------------------
+  # PER-REPLICA PERSISTENT VOLUMES
+  # ---------------------------------------------------------------------
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.podLabels }}
+        labels:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes: [ {{ .Values.storage.accessMode | quote }} ]
+        {{- if .Values.storage.className }}
+        storageClassName: {{ .Values.storage.className | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.sizeData | quote }}
+    - metadata:
+        name: logs
+      spec:
+        accessModes: [ {{ .Values.storage.accessMode | quote }} ]
+        {{- if .Values.storage.className }}
+        storageClassName: {{ .Values.storage.className | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.sizeLogs | quote }}
+    - metadata:
+        name: captures
+      spec:
+        accessModes: [ {{ .Values.storage.accessMode | quote }} ]
+        {{- if .Values.storage.className }}
+        storageClassName: {{ .Values.storage.className | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.sizeCaptures | quote }}

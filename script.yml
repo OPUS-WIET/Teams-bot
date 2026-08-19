@@ -1,0 +1,206 @@
+# script.yml — 3-hour conversation rhythm, REGULAR alternation.
+#
+# Pattern: every cycle is identical.
+#   - 2 cues fired 1 minute apart  (1 minute of speech)
+#   - 4 minutes of silence         (no cues scheduled)
+#   - repeat                       (cycle length: 6 minutes)
+#
+# Total: 30 cycles × 2 cues = 60 cues.
+# Last cue at TFS=176 → runtime ~2h 56m.
+#
+# This is the "predictable" companion to script2.yml — useful when you
+# want a deterministic schedule (e.g. for time-aligned PCAP labeling,
+# comparing runs, or just listening to a clean metronomic rhythm).
+# Compare with the original script.yaml which has 30 cues every 2 minutes
+# (i.e. no silences at all) — script.yml halves the cue count and doubles
+# the inter-cue spacing, so the call has roughly half the speech density
+# and twice the breathing room.
+#
+# Schema reminder: each cue has
+#   tfs:    <integer minutes>   Time From Start (minutes since script began)
+#   type:   TEXT | VIDEO        What kind of input this cue carries.
+#   source: <path>              Meaning depends on `type`.
+# Currently only TEXT is supported; for TEXT, `source` is a text file and
+# one random non-blank line from it is picked at runtime.
+
+cues:
+  - tfs: 1
+    type: TEXT
+    source: Lorem.md
+  - tfs: 2
+    type: TEXT
+    source: Lorem.md
+  - tfs: 7
+    type: TEXT
+    source: Lorem.md
+  - tfs: 8
+    type: TEXT
+    source: Lorem.md
+  - tfs: 13
+    type: TEXT
+    source: Lorem.md
+  - tfs: 14
+    type: TEXT
+    source: Lorem.md
+  - tfs: 19
+    type: TEXT
+    source: Lorem.md
+  - tfs: 20
+    type: TEXT
+    source: Lorem.md
+  - tfs: 25
+    type: TEXT
+    source: Lorem.md
+  - tfs: 26
+    type: TEXT
+    source: Lorem.md
+  - tfs: 31
+    type: TEXT
+    source: Lorem.md
+  - tfs: 32
+    type: TEXT
+    source: Lorem.md
+  - tfs: 37
+    type: TEXT
+    source: Lorem.md
+  - tfs: 38
+    type: TEXT
+    source: Lorem.md
+  - tfs: 43
+    type: TEXT
+    source: Lorem.md
+  - tfs: 44
+    type: TEXT
+    source: Lorem.md
+  - tfs: 49
+    type: TEXT
+    source: Lorem.md
+  - tfs: 50
+    type: TEXT
+    source: Lorem.md
+  - tfs: 55
+    type: TEXT
+    source: Lorem.md
+  - tfs: 56
+    type: TEXT
+    source: Lorem.md
+  - tfs: 61
+    type: TEXT
+    source: Lorem.md
+  - tfs: 62
+    type: TEXT
+    source: Lorem.md
+  - tfs: 67
+    type: TEXT
+    source: Lorem.md
+  - tfs: 68
+    type: TEXT
+    source: Lorem.md
+  - tfs: 73
+    type: TEXT
+    source: Lorem.md
+  - tfs: 74
+    type: TEXT
+    source: Lorem.md
+  - tfs: 79
+    type: TEXT
+    source: Lorem.md
+  - tfs: 80
+    type: TEXT
+    source: Lorem.md
+  - tfs: 85
+    type: TEXT
+    source: Lorem.md
+  - tfs: 86
+    type: TEXT
+    source: Lorem.md
+  - tfs: 91
+    type: TEXT
+    source: Lorem.md
+  - tfs: 92
+    type: TEXT
+    source: Lorem.md
+  - tfs: 97
+    type: TEXT
+    source: Lorem.md
+  - tfs: 98
+    type: TEXT
+    source: Lorem.md
+  - tfs: 103
+    type: TEXT
+    source: Lorem.md
+  - tfs: 104
+    type: TEXT
+    source: Lorem.md
+  - tfs: 109
+    type: TEXT
+    source: Lorem.md
+  - tfs: 110
+    type: TEXT
+    source: Lorem.md
+  - tfs: 115
+    type: TEXT
+    source: Lorem.md
+  - tfs: 116
+    type: TEXT
+    source: Lorem.md
+  - tfs: 121
+    type: TEXT
+    source: Lorem.md
+  - tfs: 122
+    type: TEXT
+    source: Lorem.md
+  - tfs: 127
+    type: TEXT
+    source: Lorem.md
+  - tfs: 128
+    type: TEXT
+    source: Lorem.md
+  - tfs: 133
+    type: TEXT
+    source: Lorem.md
+  - tfs: 134
+    type: TEXT
+    source: Lorem.md
+  - tfs: 139
+    type: TEXT
+    source: Lorem.md
+  - tfs: 140
+    type: TEXT
+    source: Lorem.md
+  - tfs: 145
+    type: TEXT
+    source: Lorem.md
+  - tfs: 146
+    type: TEXT
+    source: Lorem.md
+  - tfs: 151
+    type: TEXT
+    source: Lorem.md
+  - tfs: 152
+    type: TEXT
+    source: Lorem.md
+  - tfs: 157
+    type: TEXT
+    source: Lorem.md
+  - tfs: 158
+    type: TEXT
+    source: Lorem.md
+  - tfs: 163
+    type: TEXT
+    source: Lorem.md
+  - tfs: 164
+    type: TEXT
+    source: Lorem.md
+  - tfs: 169
+    type: TEXT
+    source: Lorem.md
+  - tfs: 170
+    type: TEXT
+    source: Lorem.md
+  - tfs: 175
+    type: TEXT
+    source: Lorem.md
+  - tfs: 176
+    type: TEXT
+    source: Lorem.md

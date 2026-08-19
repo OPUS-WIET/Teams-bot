@@ -129,6 +129,13 @@ Teams-bot/
 
 5. **Load the relevant skill.** For browser tasks, **always load `.pi/skills/browser-interaction/SKILL.md` first.** It contains the 4-step loop, the viewport contract, the DOM-first rules, a cookbook, and a complete worked example of logging into Teams. For audio capture/transcription in a call, load `.pi/skills/transcripts/SKILL.md` (the working `parec` + Vosk path; the WebSocket path is blocked by Teams' CSP).
 
+**For Kubernetes-mode operators:** see `docs/k8s-runbook.md` for the
+end-to-end deploy/scale/test workflow (`make deploy N=5`, `make test N=5`,
+`make connect N=0`, etc.). The canonical entry points are the
+project-root `Makefile` and `k8s/bin/setup.sh`. The implementation
+plan (`docs/plans/k8s-implementation.md`) and the design rationale
+(`docs/k8s-scaling-plan.md`) are also linked from the runbook.
+
 ## Hard rules (enforced by the tool layer)
 
 - `tool <cmd>` only. Never `python3 -c`. Never raw `playwright` from a one-off script.

@@ -1,0 +1,83 @@
+# Per-pod NodePort Services.
+#
+# Renders 3 Services per replica (CDP, VNC, noVNC) using Helm's `range`
+# over the requested replicas count. Each Service selects exactly one
+# pod via the StatefulSet pod-name label, so external traffic reaches
+# a specific pair.
+#
+# Port scheme (deterministic so connect.sh can predict them):
+#   CDP   : 30200 + pod-index
+#   VNC   : 30500 + pod-index
+#   noVNC : 30800 + pod-index
+#
+# Maximum supported replica count is 100 (30200..30299 fits in the
+# NodePort range 30000..32767 with room for future adjustments).
+{{- $ns := include "teams-agent.namespace" . }}
+{{- $fullname := include "teams-agent.fullname" . }}
+{{- $labels := include "teams-agent.labels" . }}
+{{- $replicas := int .Values.pairs.replicas }}
+{{- if gt $replicas 100 -}}
+{{- fail (printf "pairs.replicas=%d exceeds the per-pod Service port-range cap of 100 (NodePorts 30200..30299). Reduce pairs.replicas or bump nodePorts.baseCDP." $replicas) }}
+{{- end }}
+{{- range $i, $e := until $replicas }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-{{ $i }}-cdp
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+    app.kubernetes.io/component: teams-pair-cdp
+    pair: "{{ $i }}"
+spec:
+  type: NodePort
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $fullname }}-{{ $i }}
+  ports:
+    - name: cdp
+      port: 9222
+      targetPort: cdp
+      nodePort: {{ add $.Values.nodePorts.baseCDP $i }}
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-{{ $i }}-vnc
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+    app.kubernetes.io/component: teams-pair-vnc
+    pair: "{{ $i }}"
+spec:
+  type: NodePort
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $fullname }}-{{ $i }}
+  ports:
+    - name: vnc
+      port: 5900
+      targetPort: vnc
+      nodePort: {{ add $.Values.nodePorts.baseVNC $i }}
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-{{ $i }}-novnc
+  namespace: {{ $ns }}
+  labels:
+    {{- $labels | nindent 4 }}
+    app.kubernetes.io/component: teams-pair-novnc
+    pair: "{{ $i }}"
+spec:
+  type: NodePort
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $fullname }}-{{ $i }}
+  ports:
+    - name: novnc
+      port: 6080
+      targetPort: novnc
+      nodePort: {{ add $.Values.nodePorts.baseNoVNC $i }}
+      protocol: TCP
+{{- end }}

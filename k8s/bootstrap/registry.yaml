@@ -1,0 +1,145 @@
+# k8s/bootstrap/registry.yaml
+#
+# Strategy B of docs/plans/k8s-implementation.md §P0.2: a self-hosted
+# registry:2 Deployment running inside the cluster. Use this when you
+# don't have a public registry and don't want to depend on a cloud
+# provider's registry.
+#
+# This registry is reached from the host via `kubectl port-forward`:
+#   kubectl -n registry port-forward svc/registry 5000:5000
+# Then tag and push images with `localhost:5000/<name>`.
+#
+# Within the cluster, pods reach it as `registry.registry.svc:5000/<name>`
+# via the in-cluster Service.
+#
+# Apply:
+#   kubectl apply -f k8s/bootstrap/registry.yaml
+#   kubectl -n registry wait --for=condition=Available deploy/registry --timeout=120s
+#
+# Tear down:
+#   kubectl delete -f k8s/bootstrap/registry.yaml
+#   # NOTE: this leaves the registry-data PVC behind intentionally.
+#   # Delete it explicitly with `kubectl delete pvc -n registry registry-data`.
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: registry
+  labels:
+    # Keep the registry pod out of any default PodSecurity restrictions
+    # — it needs to write to its mounted PVC and bind to a hostPath
+    # indirectly (via the PVC's CSI driver).
+    app.kubernetes.io/name: registry
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: registry-data
+  namespace: registry
+  labels: { app: registry }
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # 20 GiB holds ~500 image layers comfortably for typical Teams-agent
+  # image sizes (~250MB each, two images, several tag revisions).
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: registry-conf
+  namespace: registry
+  labels: { app: registry }
+data:
+  # registry:2 config. http.tls is intentionally NOT set — the port-forward
+  # tunnel already encrypts in transit on the host. To expose publicly,
+  # add a tls block and a Secret with certs.
+  config.yml: |
+    version: 0.1
+    http:
+      addr: :5000
+      headers:
+        X-Content-Type-Options: [nosniff]
+    storage:
+      filesystem:
+        rootdirectory: /var/lib/registry
+    # No auth — port-forward is the access control. For wider exposure,
+    # add an htpasswd file and uncomment the auth block below; mount
+    # the file via an additional Secret volume.
+    # auth:
+    #   htpasswd:
+    #     realm: Registry Realm
+    #     path: /etc/docker/registry/htpasswd
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  namespace: registry
+  labels: { app: registry }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: registry }
+  strategy:
+    # Recreate is the safe choice for a single-replica stateful workload.
+    # A RollingUpdate would risk two pods writing to the same PVC.
+    type: Recreate
+  template:
+    metadata:
+      labels: { app: registry }
+    spec:
+      # Use the cluster's default service account; no special RBAC needed.
+      containers:
+        - name: registry
+          image: registry:2
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - /etc/docker/registry/config.yml
+          ports:
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+          readinessProbe:
+            # /v2/_catalog is a no-auth endpoint in registry:2.
+            tcpSocket: { port: 5000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 5000 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 50m,  memory: 128Mi }
+            limits:   { cpu: 500m, memory: 512Mi }
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/registry
+            - name: conf
+              mountPath: /etc/docker/registry
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: registry-data }
+        - name: conf
+          configMap: { name: registry-conf }
+---
+# Cluster-internal Service. External access from the host is via
+# `kubectl -n registry port-forward svc/registry 5000:5000`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  namespace: registry
+  labels: { app: registry }
+spec:
+  type: ClusterIP
+  selector: { app: registry }
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http
+      protocol: TCP

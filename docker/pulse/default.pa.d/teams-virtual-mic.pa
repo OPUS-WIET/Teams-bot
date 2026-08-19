@@ -1,0 +1,10 @@
+# default.pa.d/teams-virtual-mic.pa — Teams-agent PulseAudio modules.
+#
+# This file is included by the system default.pa at startup.
+# Previously entrypoint.sh wrote this content at runtime; now baked
+# into the image by Dockerfile (see docker/pulse/).
+
+# Teams virtual microphone
+load-module module-null-sink sink_name=virtual_mic sink_properties=device.description="Teams_Virtual_Mic"
+set-default-source virtual_mic.monitor
+set-default-sink virtual_mic

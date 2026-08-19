@@ -13,17 +13,59 @@ export TEAMS_NETNS="${TEAMS_NETNS:-teams-ns}"
 # Veth interface name (host side) for tshark capture.
 export TEAMS_IFACE="${TEAMS_IFACE:-veth0-host}"
 
+# ---------------------------------------------------------------------------
+# K8s / docker-compose mode detection.
+#
+# The tool layer (network_capture.py, etc.) needs to know whether it
+# is running inside a pod (where the agent container is reachable
+# via localhost and we drive it via `kubectl exec`) or on the host
+# (where docker-compose is in use, and we drive it via `docker exec`).
+#
+# Detection: kubelet injects KUBERNETES_SERVICE_HOST into every pod.
+# ---------------------------------------------------------------------------
+if [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+    # Inside a pod
+    export TEAMS_DOCKER_MODE="${TEAMS_DOCKER_MODE:-k8s}"
+    export TEAMS_K8S_NAMESPACE="${TEAMS_K8S_NAMESPACE:-${POD_NAMESPACE:-teams-agent}}"
+    # HOSTNAME inside a pod is the pod name (StatefulSet pods: teams-agent-N).
+    export TEAMS_K8S_POD="${TEAMS_K8S_POD:-${HOSTNAME:-teams-agent-0}}"
+else
+    # On the host (docker-compose or controlling kubectl on host)
+    export TEAMS_DOCKER_MODE="${TEAMS_DOCKER_MODE:-compose}"
+fi
+
 # CDP endpoint of the running browser.
-# Auto-detected: probes 172.27.0.2:9222 (container), localhost:9222 (host), 10.200.200.2:9222 (legacy)
+# Auto-detected based on TEAMS_DOCKER_MODE:
+#   * inside a pod  → http://localhost:9222 (intra-pod)
+#   * on the host   → probe docker-compose published port, then per-pair
+#                      NodePorts (30200..30299), then legacy IPs.
 # Override with: export CDP_URL=http://your-browser-ip:9222
 _detect_cdp_url() {
+    if [ "$TEAMS_DOCKER_MODE" = "k8s" ]; then
+        # Inside a pod, only localhost works (the CDP forwarder
+        # binds 0.0.0.0:9222 in the agent container; both containers
+        # share the netns).
+        if curl -s --max-time 2 "http://localhost:9222/json/version" | grep -q "Chrome"; then
+            echo "http://localhost:9222"
+            return 0
+        fi
+        return 1
+    fi
+
+    # On the host: try the docker-compose published port first, then
+    # per-pair NodePorts (Phase P3), then legacy fixed IPs.
     local endpoints=(
-        "http://172.27.0.2:9222"    # teams-browser container (agent container default)
-        "http://localhost:9222"    # host machine (docker compose publish)
-        "http://10.200.200.2:9222" # legacy container IP
+        "http://localhost:9222"      # docker-compose published port
+    )
+    for n in $(seq 30200 30299); do
+        endpoints+=("http://localhost:${n}")  # per-pair NodePorts
+    done
+    endpoints+=(
+        "http://172.27.0.2:9222"    # legacy docker-compose IP
+        "http://10.200.200.2:9222"  # legacy container IP
     )
     for url in "${endpoints[@]}"; do
-        if curl -s --max-time 2 "$url/json/version" | grep -q "Chrome"; then
+        if curl -s --max-time 1 "$url/json/version" | grep -q "Chrome"; then
             echo "$url"
             return 0
         fi
@@ -33,8 +75,7 @@ _detect_cdp_url() {
 
 # Set CDP_URL: auto-detect if not explicitly provided
 if [ -z "${CDP_URL:-}" ]; then
-    #CDP_URL="$(_detect_cdp_url)" || CDP_URL="http://172.27.0.2:9222"
-    CDP_URL="http://172.27.0.2:9222"
+    CDP_URL="$(_detect_cdp_url)" || CDP_URL="http://localhost:9222"
 fi
 export CDP_URL
 

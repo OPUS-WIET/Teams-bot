@@ -1,0 +1,156 @@
+# k8s/chart/values.yaml — defaults for the teams-agent Helm chart.
+#
+# Override any of these with `--set key=value` or your own values file:
+#   helm install teams-agent k8s/chart/ -f my-values.yaml
+
+# ---------------------------------------------------------------------------
+# How many independent (agent + management) pairs to deploy.
+# This is the central knob the user controls.
+# Validated 1..50 by values.schema.json.
+# ---------------------------------------------------------------------------
+pairs:
+  replicas: 1
+
+  # Container image references. Default to bare image names so the
+  # chart works on a fresh checkout with no external registry. The
+  # flow is:
+  #   1. docker build both images locally (no registry needed)
+  #   2. kind load docker-image teams-agent:latest    (or `make load`)
+  #   3. helm install — pods pull the bare image from the local node
+  #
+  # For multi-node clusters you need a registry. Easiest options:
+  #   - in-cluster registry: k8s/bin/setup.sh registry   (uses registry:2)
+  #   - external: override these values, e.g.
+  #       --set pairs.image.agent=ghcr.io/myorg/teams-agent
+  image:
+    agent:        "teams-agent"
+    management:   "teams-management"
+    tag:          "latest"
+    pullPolicy:   "IfNotPresent"
+    pullSecrets:  []   # for private registries (e.g. ECR, GHCR)
+
+# ---------------------------------------------------------------------------
+# Per-container resource footprint.
+# One Chromium + PulseAudio + tshark + CDP ≈ 1.5 GiB RAM at idle.
+# One Pi agent + tool CLI ≈ 250 MiB.
+# Multiplied by pairs.replicas for total footprint.
+# ---------------------------------------------------------------------------
+resources:
+  agent:
+    requests: { cpu: "500m", memory: "1Gi" }
+    limits:   { cpu: "2",    memory: "3Gi" }
+  management:
+    requests: { cpu: "200m", memory: "256Mi" }
+    limits:   { cpu: "1",    memory: "1Gi" }
+
+# ---------------------------------------------------------------------------
+# Persistent storage. Each pair gets three PVCs (data, logs, captures).
+# className: "" uses the cluster's default StorageClass.
+# ---------------------------------------------------------------------------
+storage:
+  className:    ""               # "" = cluster default; or e.g. "gp3", "standard", "longhorn"
+  accessMode:   "ReadWriteOnce"
+  sizeData:     "5Gi"
+  sizeLogs:     "2Gi"
+  sizeCaptures: "10Gi"
+
+# ---------------------------------------------------------------------------
+# External access via NodePort. Per-pod Services use these bases plus
+# the pod index (30200 + N for CDP, 30500 + N for VNC, 30800 + N for noVNC).
+# The actual Services are templated in Phase P3.
+# These ports must be reachable from the host (or via port-forward).
+# ---------------------------------------------------------------------------
+nodePorts:
+  baseCDP:    30200
+  baseVNC:    30500
+  baseNoVNC:  30800
+
+# ---------------------------------------------------------------------------
+# Display / VNC settings (mirrors docker-compose env).
+# Set display.enabled=false for headless deployments.
+# ---------------------------------------------------------------------------
+display:
+  enabled:    true
+  vncPassword: ""    # empty = open; set for any non-LAN use
+
+# ---------------------------------------------------------------------------
+# Network capture (tshark) BPF filter. The default excludes ARP/ICMP
+# (noise), loopback (intra-pod CDP traffic), and link-local
+# (Kubernetes node metadata).
+# ---------------------------------------------------------------------------
+capture:
+  filter: "not (arp or icmp or icmp6) and not host 127.0.0.1 and not host 169.254.169.254"
+
+# ---------------------------------------------------------------------------
+# Listener (capture-system mode) — speex/Vosk transcription of the
+# remote party's audio in calls. Disable with autostart: false.
+# ---------------------------------------------------------------------------
+listener:
+  autostart:    true
+  voskModel:    "vosk-model-en-us-0.22-lgraph"
+  vadMode:      2
+  sinkMonitor:  "virtual_mic.monitor"
+
+# ---------------------------------------------------------------------------
+# Credentials. These are rendered into a single shared Secret in this
+# phase. Per-pair Secrets come in Phase P6.
+# Leave empty if you'll inject them via a sealed-secret or external
+# secret operator; the chart will still create an empty Secret object.
+# ---------------------------------------------------------------------------
+creds:
+  openaiApiKey: ""
+  teamsEmail:   ""
+  teamsPassword: ""
+
+  # Per-pair credentials. When populated, length should equal pairs.replicas.
+  # Entries may omit password/openaiApiKey to fall back to the shared values.
+  perPair: []
+  #  - email: "pair0@example.com"
+  #    password: "secret1"
+  #    openaiApiKey: "sk-..."
+  #  - email: "pair1@example.com"
+  #    password: "secret2"
+
+# ---------------------------------------------------------------------------
+# Namespace handling. The chart does NOT create a Namespace object;
+# instead helm install is invoked with --create-namespace. After
+# install, k8s/bin/setup.sh labels the namespace for PodSecurityAdmission
+# (`pod-security.kubernetes.io/enforce: privileged`) so the agent
+# container's NET_ADMIN capability is admitted.
+# ---------------------------------------------------------------------------
+namespace:
+  name:   "teams-agent"
+
+# ---------------------------------------------------------------------------
+# ServiceAccount for the pods.
+# ---------------------------------------------------------------------------
+serviceAccount:
+  create: true
+  name:   "teams-agent"
+
+# ---------------------------------------------------------------------------
+# Optional: extra annotations / labels on all pods.
+# ---------------------------------------------------------------------------
+podAnnotations: {}
+podLabels: {}
+
+# ---------------------------------------------------------------------------
+# Optional: pod-level scheduling hints.
+# ---------------------------------------------------------------------------
+scheduling:
+  # Spread pods across nodes (inter-pod anti-affinity).
+  # Default: true. Set false on single-node clusters to avoid Pending.
+  podAntiAffinity: true
+  # Optional: nodeSelector.
+  nodeSelector: {}
+  # Optional: tolerations. The default toleration lets pods schedule
+  # on single-node clusters where the only node is a tainted
+  # control-plane (kind, k3s, minikube all do this by default).
+  # Set tolerations: [] to opt out for production clusters.
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+    - key: node-role.kubernetes.io/master
+      operator: Exists
+      effect: NoSchedule

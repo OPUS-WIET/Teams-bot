@@ -24,8 +24,8 @@
 | `networks.agent-net.ipv4_address: 172.27.0.2` | NOT NEEDED — pods share netns, talk via `localhost` | ✅ simplify |
 | `TEAMS_DOCKER_CONTAINER=teams-agent` | `kubectl exec -n <ns> <pod> -c agent -- ...` | ⚠ tool-layer change |
 | `restart: unless-stopped` | StatefulSet's default `restartPolicy: Always` | ✅ direct |
-| `build:` blocks | pre-built images in a registry | ⚠ need registry |
-| `image: teams-agent:latest` (shared, reused) | `image: <registry>/teams-agent:<tag>` in container spec | ✅ direct |
+| `build:` blocks | pre-built images in a registry (or `kind load docker-image` for single-node kind) | ⚠ only for multi-node clusters |
+| `image: teams-agent:latest` (shared, reused) | `image: <registry>/teams-agent:<tag>` in container spec (when registry is set) | ✅ direct |
 | `depends_on: agent` (start ordering) | `readinessProbe` on agent's CDP + Pi agent waits | ✅ direct |
 | bind-mounted `./tools`, `./config` (baked-in via Dockerfile) | same — baked into image at build time | ✅ unchanged |
 | per-instance `AGENT_ID` env | `valueFrom: fieldRef { fieldPath: metadata.name }` | ✅ direct |
@@ -285,15 +285,24 @@ For multi-node later: switch to Longhorn (built into k3s) or NFS.
 
 ### 3.4 Image registry
 
-**Recommend: a local registry** (e.g. `registry:2` in the same k3s, or
-just `k3s ctr` if you want to skip a registry).
+**Default: no external registry.** The chart uses bare image names
+(`teams-agent:latest`, `teams-management:latest`); `make load` only
+does `kind load docker-image`. This is sufficient for single-node
+kind and any cluster that pre-loads images into its nodes.
 
-- K8s *requires* pods to pull images from a registry, except via the
-  kubelet's "static pod" trick.
-- Simplest: `k3s` ships with `ctr` so you can `docker save` the existing
-  images and `ctr -n k8s.io images import` them. No external registry.
-- Cleaner: run `registry:2` as a Deployment, push `teams-agent:N` and
-  `teams-management:N` once.
+- Single-node kind: `kind load docker-image teams-agent:latest` —
+  no registry needed, works offline.
+- Multi-node clusters (kind, kubeadm, EKS, GKE, …): pods need to
+  pull from a registry that all nodes can reach. Two options:
+  - **In-cluster registry** (cleanest for self-contained dev):
+    `k8s/bin/setup.sh registry` deploys `registry:2`, then push to
+    `localhost:5000` (after port-forward) or `registry.registry.svc:5000`
+    from inside the cluster.
+  - **External registry** (cleanest for prod): Docker Hub, GHCR,
+    ECR, GCR, ACR. Override `REGISTRY=<your-registry>` before
+    `make deploy`.
+- Simplest escape hatch: every kubelet can also `docker load` /
+  `ctr import` images, but that's per-node and doesn't scale.
 
 ### 3.5 Port allocation strategy for external access
 
@@ -469,7 +478,7 @@ spec:
           drop: ["ALL"]
       containers:
         - name: agent
-          image: <REGISTRY>/teams-agent:<TAG>   # baked-in PulseAudio config
+          image: <REGISTRY>/teams-agent:<TAG>   # registry tag; for kind leave bare 'teams-agent'
           ports:
             - name: cdp
               containerPort: 9222              # forwarded 9223 -> 9222
@@ -515,7 +524,7 @@ spec:
               mountPath: /etc/teams-creds
               readOnly: true
         - name: management
-          image: <REGISTRY>/teams-management:<TAG>
+          image: <REGISTRY>/teams-management:<TAG>   # registry tag; for kind leave bare 'teams-management'
           env:
             - name: AGENT_ID
               valueFrom: { fieldRef: { fieldPath: metadata.name } }
@@ -685,3 +694,32 @@ overlay strategy (Kustomize `components/` patch per index, or Helm
 - [Multus CNI](https://github.com/k8snetworkplumbingwg/multus-cni)
 - The current project tree: `../Teams-bot/{docker-compose.yml,entrypoint.sh,Dockerfile,tools/_cdp.py,tools/network_capture.py,env.bash}`
 - The current 2-instance setup: `../Teams-bot-2/docker-compose.yml` (shares the same image; that's why the K8s plan is cheap — one image, N pods)
+
+---
+
+## 8. Implementation status
+
+This design has been fully implemented in the current repo.
+
+**All 8 phases done (P0–P8):**
+
+| Phase | Deliverable | Status |
+|-------|-------------|--------|
+| P0 | Cluster lifecycle + image load (no external registry required) | ✅ |
+| P1 | Image hardening (PulseAudio baked in) | ✅ |
+| P2 | Helm chart (`k8s/chart/`) | ✅ |
+| P3 | Per-pod NodePort Services + `bin/connect.sh` | ✅ |
+| P4 | `Makefile` with canonical operator UX | ✅ |
+| P5 | Tool-layer K8s mode (`env.bash` + `network_capture.py`) | ✅ |
+| P6 | Per-pair Secrets (multi-account support) | ✅ |
+| P7 | Smoke tests + pcap-check | ✅ |
+| P8 | `docs/k8s-runbook.md` operator documentation | ✅ |
+
+**Where to go from here:**
+
+- **`docs/k8s-runbook.md`** — the operator-facing how-to (quickstart,
+  architecture, workflows, troubleshooting). Read this to deploy.
+- **`docs/plans/k8s-implementation.md`** — phase-by-phase changelog of
+  what was built and why. Read this to understand the code.
+- **`k8s/README.md`** — concise reference for the `k8s/` directory.
+- **`Makefile`** — every operator target, in one place.

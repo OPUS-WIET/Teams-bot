@@ -80,6 +80,14 @@ COPY setup/              /app/setup/
 COPY config/             /app/config/
 COPY .env.example        /app/.env.example
 
+# PulseAudio runtime config — baked into the image so the entrypoint
+# doesn't need to write to /etc at startup (read-only-rootfs friendly).
+# See docker/pulse/ for the source files; the daemon.conf.d file lets
+# PulseAudio start as root with shared-memory disabled; the default.pa
+# fragment loads the `virtual_mic` null-sink.
+COPY docker/pulse/daemon.conf.d/teams.conf          /etc/pulse/daemon.conf.d/teams.conf
+COPY docker/pulse/default.pa.d/teams-virtual-mic.pa /etc/pulse/default.pa.d/teams-virtual-mic.pa
+
 RUN chmod +x /app/entrypoint.sh /app/setup/*.sh /app/env.bash \
     && chmod +x /app/tools/*.py \
     && mkdir -p /captures /logs /data

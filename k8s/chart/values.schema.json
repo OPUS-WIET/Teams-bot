@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "teams-agent Helm chart values",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "pairs": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many independent (agent + management) pairs to deploy. Maximum is 100 because per-pod NodePort services use the 30200-30299 / 30500-30599 / 30800-30899 ranges."
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "agent":      { "type": "string", "minLength": 1 },
+            "management": { "type": "string", "minLength": 1 },
+            "tag":        { "type": "string", "minLength": 1 },
+            "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] },
+            "pullSecrets": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent":      { "$ref": "#/$defs/containerResources" },
+        "management": { "$ref": "#/$defs/containerResources" }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "className":    { "type": "string" },
+        "accessMode":   { "type": "string", "enum": ["ReadWriteOnce", "ReadWriteMany", "ReadOnlyMany"] },
+        "sizeData":     { "type": "string", "pattern": "^[0-9]+[KMGTPE]i?$" },
+        "sizeLogs":     { "type": "string", "pattern": "^[0-9]+[KMGTPE]i?$" },
+        "sizeCaptures": { "type": "string", "pattern": "^[0-9]+[KMGTPE]i?$" }
+      }
+    },
+    "nodePorts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseCDP":    { "type": "integer", "minimum": 30000, "maximum": 32767 },
+        "baseVNC":    { "type": "integer", "minimum": 30000, "maximum": 32767 },
+        "baseNoVNC":  { "type": "integer", "minimum": 30000, "maximum": 32767 }
+      }
+    },
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled":     { "type": "boolean" },
+        "vncPassword": { "type": "string" }
+      }
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "filter": { "type": "string", "minLength": 1 }
+      }
+    },
+    "listener": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autostart":   { "type": "boolean" },
+        "voskModel":   { "type": "string", "minLength": 1 },
+        "vadMode":     { "type": "integer", "minimum": 0, "maximum": 3 },
+        "sinkMonitor": { "type": "string", "minLength": 1 }
+      }
+    },
+    "creds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "openaiApiKey":  { "type": "string" },
+        "teamsEmail":    { "type": "string" },
+        "teamsPassword": { "type": "string" },
+        "perPair": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "email":        { "type": "string" },
+              "password":     { "type": "string" },
+              "openaiApiKey": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "namespace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name":   { "type": "string", "minLength": 1 }
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": { "type": "boolean" },
+        "name":   { "type": "string" }
+      }
+    },
+    "podAnnotations": { "type": "object" },
+    "podLabels":      { "type": "object" },
+    "scheduling": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "podAntiAffinity": { "type": "boolean" },
+        "nodeSelector":    { "type": "object" },
+        "tolerations":     { "type": "array" }
+      }
+    }
+  },
+  "$defs": {
+    "containerResources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requests": { "$ref": "#/$defs/resourceMap" },
+        "limits":   { "$ref": "#/$defs/resourceMap" }
+      }
+    },
+    "resourceMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu":    { "type": "string", "pattern": "^([0-9]+m?|[0-9]+\\.[0-9]+)$" },
+        "memory": { "type": "string", "pattern": "^[0-9]+[KMGTPE]i?$" }
+      }
+    }
+  }
+}

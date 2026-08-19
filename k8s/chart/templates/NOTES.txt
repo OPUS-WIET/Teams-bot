@@ -1,0 +1,32 @@
+teams-agent {{ .Chart.Version }} installed in namespace "{{ include "teams-agent.namespace" . }}" with {{ .Values.pairs.replicas }} replica(s).
+
+Pods:
+  kubectl -n {{ include "teams-agent.namespace" . }} get pods -l app=teams-agent
+  kubectl -n {{ include "teams-agent.namespace" . }} get statefulset {{ include "teams-agent.fullname" . }}
+
+Per-pair PVCs (3 per replica):
+  kubectl -n {{ include "teams-agent.namespace" . }} get pvc -l app=teams-agent
+
+Per-pair logs:
+  kubectl -n {{ include "teams-agent.namespace" . }} logs teams-agent-0 -c agent      --tail=50
+  kubectl -n {{ include "teams-agent.namespace" . }} logs teams-agent-0 -c management --tail=50
+
+Reach the Chromium inside a pod:
+  kubectl -n {{ include "teams-agent.namespace" . }} exec teams-agent-0 -c agent -- curl -s http://localhost:9222/json/version
+
+External access (Phase P3):
+  Per-pod NodePort Services will be added next. Until then, use
+  kubectl port-forward to reach a specific pair:
+    kubectl -n {{ include "teams-agent.namespace" . }} port-forward teams-agent-0 9222:9222 5900:5900 6080:6080
+  Then on the host:
+    CDP_URL=http://localhost:9222 tool browser --check
+    http://localhost:6080/vnc.html?autoconnect=1
+
+Scaling (change pairs.replicas):
+  helm upgrade {{ .Release.Name }} . -n {{ include "teams-agent.namespace" . }} \
+    --reuse-values --set pairs.replicas=N
+
+Tear down:
+  helm uninstall {{ .Release.Name }} -n {{ include "teams-agent.namespace" . }}
+  # Optional: also delete PVCs
+  kubectl delete pvc -n {{ include "teams-agent.namespace" . }} -l app=teams-agent

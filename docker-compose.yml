@@ -54,7 +54,7 @@ services:
     # 5900: exposed when USE_X_DISPLAY=1 so native VNC clients can
     #       connect to the in-container browser via x11vnc.
     # 6080: exposed when NOVNC_AUTOSTART=1 so the noVNC web viewer
-    #       (running inside the agent) is reachable from the host.
+    #       (tools/novnc_server.py) is reachable from the host.
     ports:
       - "9222:9222"
       - "5900:5900"
@@ -110,7 +110,8 @@ services:
       - ./AGENTS.md:/app/AGENTS.md
       - ./README.md:/app/README.md
       - ./run_script.sh:/app/run_script.sh
-      - ./script.md:/app/script.md
+      - ./script.yml:/app/script.yml
+      - ./Lorem.md:/app/Lorem.md
       - ./credentials.txt:/app/credentials.txt
     environment:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
