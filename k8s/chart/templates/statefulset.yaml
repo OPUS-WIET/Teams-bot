@@ -88,8 +88,9 @@ spec:
           image: "{{ .Values.pairs.image.agent }}:{{ .Values.pairs.image.tag }}"
           imagePullPolicy: {{ .Values.pairs.image.pullPolicy }}
           securityContext:
+            privileged: true
             capabilities:
-              add:  ["NET_ADMIN", "NET_RAW"]
+              add:  ["NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "CAP_DAC_OVERRIDE"]
               drop: ["ALL"]
           ports:
             - name: cdp

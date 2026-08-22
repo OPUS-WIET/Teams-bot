@@ -27,9 +27,15 @@ services:
     hostname: teams-agent
 
     # We need NET_ADMIN to create the netns + veth pair inside the
-    # container. We do NOT need privileged, NET_RAW, or SYS_ADMIN.
+    # container. For v4l2loopback virtual camera we also need:
+    # - privileged: true (for modprobe)
+    # - SYS_MODULE, SYS_ADMIN, CAP_DAC_OVERRIDE capabilities
     cap_add:
       - NET_ADMIN
+      - SYS_ADMIN
+      - SYS_MODULE
+      - CAP_DAC_OVERRIDE
+    privileged: true
 
     # We need to be able to ping out (Teams needs the internet), and
     # the in-container veth pair uses 10.200.200.0/24. Keep an
@@ -79,6 +85,13 @@ services:
       # VNC / noVNC (Phases 1-3 of docs/vnc-physical-operations.md).
       - USE_X_DISPLAY=${USE_X_DISPLAY:-1}
       - USE_FAKE_MEDIA=${USE_FAKE_MEDIA:-1}
+      # v4l2loopback virtual camera (requires privileged: true, kernel headers)
+      # Disabled by default for local dev (kernel headers may not match)
+      # Enable in K8s via values.yaml v4l2Camera.enabled=true
+      - USE_V4L2_CAMERA=${USE_V4L2_CAMERA:-0}
+      - V4L2_DEVICE_NR=${V4L2_DEVICE_NR:-10}
+      - V4L2_CARD_LABEL=${V4L2_CARD_LABEL:-Teams Virtual Cam}
+      - V4L2_FEED_VIDEO=${V4L2_FEED_VIDEO:-/data/fake-video.y4m}
       - VNC_DISPLAY=${VNC_DISPLAY:-:99}
       - VNC_PORT=${VNC_PORT:-5900}
       - VNC_WEB_PORT=${VNC_WEB_PORT:-6080}

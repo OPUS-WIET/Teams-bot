@@ -51,8 +51,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgbm1 \
         libpango-1.0-0 \
         libcairo2 \
+        v4l2loopback-dkms \
+        v4l2loopback-utils \
+        linux-headers-generic \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /root/.cache/ms-playwright
+
+# Build v4l2loopback module for the current kernel during image build
+# This ensures the module is available at runtime regardless of kernel version
+RUN dkms add -m v4l2loopback -v 0.12.7 2>/dev/null || true && \
+    dkms build -m v4l2loopback -v 0.12.7 -k $(uname -r) 2>/dev/null || true && \
+    dkms install -m v4l2loopback -v 0.12.7 -k $(uname -r) 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Stage 2: project files + Python deps.

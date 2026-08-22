@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+#
 # k8s/bin/setup.sh — Phase P0 orchestrator.
 #
 # One entry point that wraps everything Phase P0 of the K8s
@@ -48,21 +49,129 @@
 #   * Idempotent: re-running `verify` or `registry` is safe.
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."   # repo root
 
+# --- Constants ---
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly BIN_DIR="${SCRIPT_DIR}"
+readonly K8S_DIR="$(cd "${BIN_DIR}/.." && pwd)"
+readonly CHART_DIR="${K8S_DIR}/chart"
+
+# --- Globals ---
 cmd="${1:-help}"
-shift || true
 
-BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-K8S_DIR="$(cd "${BIN_DIR}/.." && pwd)"
-CHART_DIR="${K8S_DIR}/chart"
+#######################################
+# Print usage and exit.
+#######################################
+print_usage() {
+    sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
 
-# Subcommand implementations --------------------------------------------------
+#######################################
+# Resolve registry from env or k8s/.env.
+# Outputs:
+#   Registry URL (empty if none)
+#######################################
+resolve_registry() {
+    local registry="${REGISTRY:-}"
 
+    if [[ -z "${registry}" && -f k8s/.env ]]; then
+        registry=$(grep -E '^[[:space:]]*REGISTRY[[:space:]]*=' k8s/.env | head -1 \
+            | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs || true)
+    fi
+
+    echo "${registry}"
+}
+
+#######################################
+# Build helm arguments common to install/upgrade.
+# Arguments:
+#   action (install|upgrade)
+# Outputs:
+#   Helm arguments array (printed, one per line)
+#######################################
+build_helm_args() {
+    local action="$1"
+    local pairs_replicas=""
+    local tag="${TAG:-latest}"
+    local ns="${TEAMS_NAMESPACE:-teams-agent}"
+    local registry
+    registry=$(resolve_registry)
+
+    # Handle N=X argument
+    if [[ "${1:-}" =~ ^N=([0-9]+)$ ]]; then
+        pairs_replicas="${BASH_REMATCH[1]}"
+        shift
+    fi
+
+    # Auto-detect kind cluster for pullPolicy
+    local pull_policy="${PULL_POLICY:-auto}"
+    if [[ "${pull_policy}" == "auto" ]]; then
+        local provider
+        provider=$(kubectl get nodes -o jsonpath='{.items[0].spec.providerID}' 2>/dev/null || true)
+        if [[ "${provider}" == kind://* ]]; then
+            pull_policy=Never
+        else
+            pull_policy=IfNotPresent
+        fi
+        echo "==> Auto-detected cluster provider: ${provider:-unknown}; using pullPolicy=${pull_policy}" >&2
+    fi
+
+    local helm_args=(
+        --namespace "${ns}"
+        --set "pairs.image.agent=${registry:+${registry}/}teams-agent"
+        --set "pairs.image.management=${registry:+${registry}/}teams-management"
+        --set "pairs.image.tag=${tag}"
+        --set "pairs.image.pullPolicy=${pull_policy}"
+    )
+
+    if [[ -n "${pairs_replicas}" ]]; then
+        helm_args+=(--set "pairs.replicas=${pairs_replicas}")
+    fi
+
+    # Auto-include per-pair creds if k8s/.env.creds exists
+    if [[ -f k8s/.env.creds ]]; then
+        echo "==> Found k8s/.env.creds; including creds.perPair" >&2
+        local creds_arg
+        creds_arg=$(cmd_creds_seed k8s/.env.creds)
+        helm_args+=("${creds_arg}")
+    fi
+
+    printf '%s\n' "${helm_args[@]}"
+}
+
+#######################################
+# Label namespace for PodSecurityAdmission (privileged).
+# Arguments:
+#   Namespace name
+#######################################
+label_namespace_for_psa() {
+    local ns="$1"
+
+    echo "==> Labeling namespace '${ns}' for PodSecurityAdmission (privileged)" >&2
+    local i
+    for i in $(seq 1 10); do
+        if kubectl get namespace "${ns}" >/dev/null 2>&1; then
+            kubectl label namespace "${ns}" \
+                pod-security.kubernetes.io/enforce=privileged \
+                pod-security.kubernetes.io/audit=privileged \
+                pod-security.kubernetes.io/warn=privileged \
+                --overwrite 2>&1 && break
+        fi
+        sleep 1
+    done
+}
+
+#######################################
+# cmd_verify: Run cluster verification.
+#######################################
 cmd_verify() {
     "${BIN_DIR}/cluster-verify.sh" "$@"
 }
 
+#######################################
+# cmd_registry: Deploy in-cluster registry.
+#######################################
 cmd_registry() {
     echo "==> Applying k8s/bootstrap/registry.yaml"
     kubectl apply -f "${K8S_DIR}/bootstrap/registry.yaml"
@@ -94,6 +203,9 @@ Next:
 EOF
 }
 
+#######################################
+# cmd_registry_down: Tear down in-cluster registry.
+#######################################
 cmd_registry_down() {
     echo "==> Deleting registry resources (PVC is preserved)"
     kubectl delete -f "${K8S_DIR}/bootstrap/registry.yaml" --ignore-not-found
@@ -102,87 +214,94 @@ cmd_registry_down() {
     echo "To remove it:  kubectl delete pvc -n registry registry-data"
 }
 
+#######################################
+# cmd_load: Build and push images.
+#######################################
 cmd_load() {
     "${BIN_DIR}/images-load.sh" "$@"
 }
 
+#######################################
+# cmd_creds_seed: Render creds.perPair JSON from k8s/.env.creds.
+# Arguments:
+#   Credentials file path (default: k8s/.env.creds)
+# Outputs:
+#   --set-json argument for helm
+#######################################
 cmd_creds_seed() {
-    # Read k8s/.env.creds and emit a `--set creds.perPair=[...]` flag
-    # that the chart understands. Print (don't apply) so the caller
-    # can pipe it into helm install / upgrade.
     local creds_file="${1:-k8s/.env.creds}"
-    if [[ ! -f "$creds_file" ]]; then
-        echo "ERROR: $creds_file not found." >&2
-        echo "       Copy k8s/.env.creds.example to $creds_file and fill it in." >&2
+
+    if [[ ! -f "${creds_file}" ]]; then
+        echo "ERROR: ${creds_file} not found." >&2
+        echo "       Copy k8s/.env.creds.example to ${creds_file} and fill it in." >&2
         return 1
     fi
 
-    # Parse PAIR_<N>_<FIELD>=<value> lines.
-    local -A pairs
+    # Parse PAIR_<N>_<FIELD>=<value> lines
+    declare -A pairs
     local max_idx=0
+    local key value
+
     while IFS='=' read -r key value; do
-        # Strip comments and blanks.
-        [[ "$key" =~ ^#.*$ || -z "$key" ]] && continue
-        if [[ "$key" =~ ^PAIR_([0-9]+)_(EMAIL|PASSWORD|OPENAI_API_KEY)$ ]]; then
+        [[ "${key}" =~ ^#.*$ || -z "${key}" ]] && continue
+        if [[ "${key}" =~ ^PAIR_([0-9]+)_(EMAIL|PASSWORD|OPENAI_API_KEY)$ ]]; then
             local idx="${BASH_REMATCH[1]}"
             local field="${BASH_REMATCH[2]}"
-            pairs["${idx}:${field}"]="$value"
-            if [[ "$idx" -gt "$max_idx" ]]; then
-                max_idx=$idx
+            pairs["${idx}:${field}"]="${value}"
+            if [[ "${idx}" -gt "${max_idx}" ]]; then
+                max_idx=${idx}
             fi
         fi
-    done < "$creds_file"
+    done < "${creds_file}"
 
-    if [[ "${#pairs[@]}" -eq 0 ]]; then
-        echo "ERROR: no PAIR_<N>_* entries found in $creds_file" >&2
+    if [[ ${#pairs[@]} -eq 0 ]]; then
+        echo "ERROR: no PAIR_<N>_* entries found in ${creds_file}" >&2
         return 1
     fi
 
-    # Build the perPair array as proper JSON. Use jq if available;
-    # otherwise build it by hand. We emit --set-json because helm's
-    # --set parser can't handle JSON commas in values.
     local json=""
     if command -v jq >/dev/null 2>&1; then
-        # Build a JSON array via jq for safety.
         local entries=""
-        for ((i=0; i<=max_idx; i++)); do
+        local i
+        for ((i = 0; i <= max_idx; i++)); do
             local email="${pairs[${i}:EMAIL]:-}"
             local password="${pairs[${i}:PASSWORD]:-}"
             local openai_key="${pairs[${i}:OPENAI_API_KEY]:-}"
             entries+="$(jq -nc \
-                --arg email "$email" \
-                --arg password "$password" \
-                --arg openaiApiKey "$openai_key" \
+                --arg email "${email}" \
+                --arg password "${password}" \
+                --arg openaiApiKey "${openai_key}" \
                 '{email:$email,password:$password,openaiApiKey:$openaiApiKey}
                  | with_entries(select(.value != ""))')"
-            [[ $i -lt $max_idx ]] && entries+=","
+            [[ ${i} -lt ${max_idx} ]] && entries+=","
         done
-        json="[$entries]"
+        json="[${entries}]"
     else
-        # Hand-rolled JSON. Handles embedded double quotes by escaping.
+        # Hand-rolled JSON
         json="["
-        for ((i=0; i<=max_idx; i++)); do
+        local i
+        for ((i = 0; i <= max_idx; i++)); do
             local email="${pairs[${i}:EMAIL]:-}"
             local password="${pairs[${i}:PASSWORD]:-}"
             local openai_key="${pairs[${i}:OPENAI_API_KEY]:-}"
-            [[ $i -gt 0 ]] && json+=","
+            [[ ${i} -gt 0 ]] && json+=","
             json+="{"
             local first=1
-            if [[ -n "$email" ]]; then
-                json+="\"email\":\"$(printf '%s' "$email" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+            if [[ -n "${email}" ]]; then
+                json+="\"email\":\"$(printf '%s' "${email}" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
                 first=0
             fi
-            if [[ -n "$password" ]]; then
-                [[ $first -eq 0 ]] && json+=","
-                json+="\"password\":\"$(printf '%s' "$password" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+            if [[ -n "${password}" ]]; then
+                [[ ${first} -eq 0 ]] && json+=","
+                json+="\"password\":\"$(printf '%s' "${password}" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
                 first=0
             fi
-            if [[ -n "$openai_key" ]]; then
-                [[ $first -eq 0 ]] && json+=","
-                json+="\"openaiApiKey\":\"$(printf '%s' "$openai_key" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+            if [[ -n "${openai_key}" ]]; then
+                [[ ${first} -eq 0 ]] && json+=","
+                json+="\"openaiApiKey\":\"$(printf '%s' "${openai_key}" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
                 first=0
             fi
-            [[ $first -eq 1 ]] && json+="\"\":\"\""
+            [[ ${first} -eq 1 ]] && json+="\"\":\"\""
             json+="}"
         done
         json+="]"
@@ -191,140 +310,90 @@ cmd_creds_seed() {
     echo "--set-json creds.perPair=${json}"
 }
 
-cmd_helm() {
-    local action="$1"; shift || true
+#######################################
+# cmd_helm_install: Install the Helm chart.
+#######################################
+cmd_helm_install() {
+    shift # consume 'install'
+    local helm_args
+    mapfile -t helm_args < <(build_helm_args "$@")
 
-    # N=5 → --set pairs.replicas=5 (matches Makefile convention)
-    local pairs_replicas=""
-    if [[ "${1:-}" =~ ^N=([0-9]+)$ ]]; then
-        pairs_replicas="${BASH_REMATCH[1]}"
-        shift
+    echo "==> helm install teams-agent ${CHART_DIR} ${helm_args[*]}" >&2
+    if ! helm install teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"; then
+        return 1
     fi
 
-    # Determine image refs from REGISTRY env / k8s/.env.
-    local registry="${REGISTRY:-}"
-    if [[ -z "$registry" && -f k8s/.env ]]; then
-        registry=$(grep -E '^[[:space:]]*REGISTRY[[:space:]]*=' k8s/.env | head -1 \
-            | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs || true)
-    fi
-    if [[ -z "$registry" ]]; then
-        # Empty registry is fine for kind-based local testing where the
-        # chart uses bare image names (e.g. teams-agent:latest) and the
-        # kind node has them loaded via `kind load docker-image`.
-        # Render with no registry prefix.
-        registry=""
-    fi
-
-    # Auto-detect kind clusters (providerID starts with "kind://")
-    # and default pullPolicy to Never. The kind kubelet can't reach
-    # the in-cluster registry (it uses the host's Docker resolver,
-    # not CoreDNS). Workaround: 'kind load docker-image' puts images
-    # in the kind-node's containerd; Never tells the kubelet to skip
-    # the registry HEAD that would otherwise fail.
-    # Users can still pass PULL_POLICY=IfNotPresent to opt out.
-    if [[ "${PULL_POLICY:-auto}" == "auto" ]]; then
-        local provider
-        provider=$(kubectl get nodes -o jsonpath='{.items[0].spec.providerID}' 2>/dev/null || true)
-        if [[ "$provider" == kind://* ]]; then
-            PULL_POLICY=Never
-        else
-            PULL_POLICY=IfNotPresent
-        fi
-        helm_args+=(--set "pairs.image.pullPolicy=${PULL_POLICY}")
-        echo "==> Auto-detected cluster provider: ${provider:-unknown}; using pullPolicy=${PULL_POLICY}" >&2
-    fi
-
-    # Default to "latest" so the chart's image reference matches what
-    # `images-load.sh` pushes to the registry (and what `kind load
-    # docker-image` puts in the kind node's containerd). Override
-    # with TAG=v0.2.0 etc. for release-tagged deployments.
-    local tag="${TAG:-latest}"
     local ns="${TEAMS_NAMESPACE:-teams-agent}"
-
-    local helm_args=(
-        --namespace "$ns"
-        --set "pairs.image.agent=${registry:+${registry}/}teams-agent"
-        --set "pairs.image.management=${registry:+${registry}/}teams-management"
-        --set "pairs.image.tag=${tag}"
-    )
-    if [[ -n "$pairs_replicas" ]]; then
-        helm_args+=(--set "pairs.replicas=${pairs_replicas}")
-    fi
-
-    case "$action" in
-        install)
-            helm_args+=(--create-namespace)
-            # Auto-include per-pair creds if k8s/.env.creds exists
-            if [[ -f k8s/.env.creds ]]; then
-                echo "==> Found k8s/.env.creds; including creds.perPair"
-                helm_args+=($(cmd_creds_seed k8s/.env.creds))
-            fi
-            echo "==> helm install teams-agent ${CHART_DIR} ${helm_args[*]}"
-            if ! helm install teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"; then
-                return 1
-            fi
-
-            # Label the namespace so the agent container's NET_ADMIN
-            # capability is admitted by PodSecurityAdmission. The chart
-            # doesn't create the Namespace object itself (to avoid
-            # racing with --create-namespace), so we apply the labels
-            # post-install. helm --create-namespace is async, so we may
-            # need to wait for the namespace to actually appear.
-            echo "==> Labeling namespace '$ns' for PodSecurityAdmission (privileged)"
-            for _ in $(seq 1 10); do
-                if kubectl get namespace "$ns" >/dev/null 2>&1; then
-                    kubectl label namespace "$ns" \
-                        pod-security.kubernetes.io/enforce=privileged \
-                        pod-security.kubernetes.io/audit=privileged \
-                        pod-security.kubernetes.io/warn=privileged \
-                        --overwrite 2>&1 && break
-                fi
-                sleep 1
-            done
-            ;;
-        upgrade)
-            # Auto-include per-pair creds if k8s/.env.creds exists
-            if [[ -f k8s/.env.creds ]]; then
-                echo "==> Found k8s/.env.creds; including creds.perPair"
-                helm_args+=($(cmd_creds_seed k8s/.env.creds))
-            fi
-            echo "==> helm upgrade teams-agent ${CHART_DIR} ${helm_args[*]}"
-            helm upgrade teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"
-            ;;
-        uninstall)
-            echo "==> helm uninstall teams-agent -n $ns"
-            helm uninstall teams-agent -n "$ns" "$@"
-            ;;
-        template)
-            helm template teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"
-            ;;
-        lint)
-            helm lint "${CHART_DIR}" "$@"
-            ;;
-    esac
+    label_namespace_for_psa "${ns}"
 }
 
+#######################################
+# cmd_helm_upgrade: Upgrade the Helm chart.
+#######################################
+cmd_helm_upgrade() {
+    shift # consume 'upgrade'
+    local helm_args
+    mapfile -t helm_args < <(build_helm_args "$@")
+
+    echo "==> helm upgrade teams-agent ${CHART_DIR} ${helm_args[*]}" >&2
+    helm upgrade teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"
+}
+
+#######################################
+# cmd_helm_uninstall: Uninstall the Helm chart.
+#######################################
+cmd_helm_uninstall() {
+    local ns="${TEAMS_NAMESPACE:-teams-agent}"
+    echo "==> helm uninstall teams-agent -n ${ns}" >&2
+    helm uninstall teams-agent -n "${ns}" "$@"
+}
+
+#######################################
+# cmd_helm_template: Template the Helm chart.
+#######################################
+cmd_helm_template() {
+    shift # consume 'template'
+    local helm_args
+    mapfile -t helm_args < <(build_helm_args "$@")
+
+    helm template teams-agent "${CHART_DIR}" "${helm_args[@]}" "$@"
+}
+
+#######################################
+# cmd_helm_lint: Lint the Helm chart.
+#######################################
+cmd_helm_lint() {
+    shift # consume 'lint'
+    helm lint "${CHART_DIR}" "$@"
+}
+
+#######################################
+# cmd_all: Run verify + load.
+#######################################
 cmd_all() {
     cmd_verify "${QUIET:+--quiet}"
     echo
     cmd_load "$@"
 }
 
+#######################################
+# cmd_status: Print deployment status.
+#######################################
 cmd_status() {
-    # Suppress kubectl's connection-refused noise when no cluster is set up.
     local kc="kubectl --request-timeout=2s"
+
     echo "=== Cluster context ==="
-    $kc config current-context 2>/dev/null || echo "  (no context configured; run 'kubectl config use-context <name>')"
-    if $kc cluster-info >/dev/null 2>&1; then
-        $kc cluster-info 2>&1 | head -3 | sed 's/^/  /'
+    ${kc} config current-context 2>/dev/null || echo "  (no context configured; run 'kubectl config use-context <name>')"
+    if ${kc} cluster-info >/dev/null 2>&1; then
+        ${kc} cluster-info 2>&1 | head -3 | sed 's/^/  /'
     else
         echo "  (cluster unreachable)"
     fi
     echo
 
     echo "=== Nodes ==="
-    if $kc get nodes >/dev/null 2>&1; then
-        $kc get nodes --no-headers 2>/dev/null \
+    if ${kc} get nodes >/dev/null 2>&1; then
+        ${kc} get nodes --no-headers 2>/dev/null \
             | awk '{printf "  %-40s %-7s %s\n", $1, $2, $NF}'
     else
         echo "  (no nodes reachable)"
@@ -332,18 +401,18 @@ cmd_status() {
     echo
 
     echo "=== StorageClasses ==="
-    if $kc get storageclass >/dev/null 2>&1; then
+    if ${kc} get storageclass >/dev/null 2>&1; then
         local sc
-        sc=$($kc get storageclass --no-headers 2>/dev/null \
+        sc=$(${kc} get storageclass --no-headers 2>/dev/null \
             | awk '{
                 is_default="";
                 for (i=1;i<=NF;i++) if ($i ~ /true/) is_default=" (default)";
                 printf "  %-30s%s\n", $1, is_default;
             }')
-        if [[ -z "$sc" ]]; then
+        if [[ -z "${sc}" ]]; then
             echo "  (none installed)"
         else
-            echo "$sc"
+            echo "${sc}"
         fi
     else
         echo "  (no StorageClasses reachable)"
@@ -351,8 +420,8 @@ cmd_status() {
     echo
 
     echo "=== In-cluster registry (if Strategy B is in use) ==="
-    if $kc get ns registry >/dev/null 2>&1; then
-        $kc -n registry get deploy,svc,pod --no-headers 2>/dev/null \
+    if ${kc} get ns registry >/dev/null 2>&1; then
+        ${kc} -n registry get deploy,svc,pod --no-headers 2>/dev/null \
             | awk '{printf "  %-30s %-20s %s\n", $1, $2, $4}'
     else
         echo "  (not deployed; run 'k8s/bin/setup.sh registry' to deploy)"
@@ -360,46 +429,50 @@ cmd_status() {
     echo
 
     echo "=== Registry config (k8s/.env or project .env) ==="
-    local r=""
-    if [[ -n "${REGISTRY:-}" ]]; then
-        r="$REGISTRY"
-    elif [[ -f k8s/.env ]]; then
-        r=$(grep -E '^[[:space:]]*REGISTRY[[:space:]]*=' k8s/.env | head -1 \
-            | cut -d= -f2- | tr -d '"' | tr -d "'" | xargs || true)
-    fi
-    if [[ -n "$r" ]]; then
-        echo "  REGISTRY=$r"
+    local r
+    r=$(resolve_registry)
+    if [[ -n "${r}" ]]; then
+        echo "  REGISTRY=${r}"
     else
         echo "  REGISTRY not set (no external registry; using bare image tags via kind load)"
     fi
 }
 
-cmd_help() {
-    sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+#######################################
+# Main entry point.
+#######################################
+main() {
+    cd "${REPO_ROOT}"
+
+    shift || true # consume subcommand
+
+    case "${cmd}" in
+        create)        "${BIN_DIR}/cluster-create.sh" "$@" ;;
+        delete)        "${BIN_DIR}/cluster-delete.sh" "$@" ;;
+        verify)        cmd_verify "$@" ;;
+        registry)      cmd_registry "$@" ;;
+        registry-down) cmd_registry_down "$@" ;;
+        load)          cmd_load "$@" ;;
+        rebuild)       "${BIN_DIR}/rebuild-images.sh" "$@" ;;
+        install)       cmd_helm_install "$@" ;;
+        upgrade)       cmd_helm_upgrade "$@" ;;
+        uninstall)     cmd_helm_uninstall "$@" ;;
+        template)      cmd_helm_template "$@" ;;
+        lint)          cmd_helm_lint "$@" ;;
+        connect)       "${BIN_DIR}/connect.sh" "$@" ;;
+        creds-seed)    cmd_creds_seed "$@" ;;
+        test)          "${BIN_DIR}/../tests/smoke.sh" "$@"
+                       echo
+                       "${BIN_DIR}/../tests/pcap-check.sh" "$@" ;;
+        all)           cmd_all "$@" ;;
+        status)        cmd_status "$@" ;;
+        help|--help|-h|"") print_usage ;;
+        *)
+            echo "Unknown subcommand: ${cmd}" >&2
+            print_usage >&2
+            return 1
+            ;;
+    esac
 }
 
-case "$cmd" in
-    create)        "${BIN_DIR}/cluster-create.sh" "$@" ;;
-    delete)        "${BIN_DIR}/cluster-delete.sh" "$@" ;;
-    verify)        cmd_verify "$@" ;;
-    registry)      cmd_registry "$@" ;;
-    registry-down) cmd_registry_down "$@" ;;
-    load)          cmd_load "$@" ;;
-    rebuild)       "${BIN_DIR}/rebuild-images.sh" "$@" ;;
-    install|upgrade|uninstall|template|lint)
-                  cmd_helm "$cmd" "$@" ;;
-    connect)       "${BIN_DIR}/connect.sh" "$@" ;;
-    creds-seed)    cmd_creds_seed "$@" ;;
-    test)          "${BIN_DIR}/../tests/smoke.sh" "$@"
-                  echo
-                  "${BIN_DIR}/../tests/pcap-check.sh" "$@"
-                  ;;
-    all)           cmd_all "$@" ;;
-    status)        cmd_status "$@" ;;
-    help|--help|-h|"") cmd_help ;;
-    *)
-        echo "Unknown subcommand: $cmd" >&2
-        cmd_help >&2
-        exit 1
-        ;;
-esac
+main "$@"

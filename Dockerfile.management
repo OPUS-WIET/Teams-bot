@@ -35,6 +35,9 @@ RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 COPY env.bash /app/env.bash
 COPY tools/ /app/tools/
 COPY config/ /app/config/
+COPY run_script.sh /app/run_script.sh
+COPY staringman.mp4 /app/video.mp4
+#COPY Lorem.md /app/Lorem.md
 
 RUN chmod +x /app/env.bash /app/tools/*.py
 

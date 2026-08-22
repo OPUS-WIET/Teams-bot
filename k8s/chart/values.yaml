@@ -92,6 +92,23 @@ listener:
   sinkMonitor:  "virtual_mic.monitor"
 
 # ---------------------------------------------------------------------------
+# Fake media (Chromium --use-file-for-fake-{audio,video}-capture).
+# Set to false to use real PulseAudio sources (requires USE_X_DISPLAY=true).
+# ---------------------------------------------------------------------------
+fakeMedia:
+  enabled:    true
+
+
+# Virtual camera via v4l2loopback (kernel module).
+# Creates a real /dev/videoX device that Chromium sees as a physical camera.
+# Requires privileged: true and SYS_MODULE capability.
+# ---------------------------------------------------------------------------
+v4l2Camera:
+  enabled:    false  # Set true on clusters with kernel headers (not kind)
+  deviceNr:   10              # Creates /dev/video10
+  cardLabel:  "Teams Virtual Cam"
+  feedVideo:  "/data/fake-video.y4m"  # Loop this file
+# ---------------------------------------------------------------------------
 # Credentials. These are rendered into a single shared Secret in this
 # phase. Per-pair Secrets come in Phase P6.
 # Leave empty if you'll inject them via a sealed-secret or external

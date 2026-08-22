@@ -154,6 +154,7 @@ These were in the previous version and have been intentionally removed:
 - `v4l2loopback` + PulseAudio — replaced by Chromium's built-in `--use-fake-{ui,device}-for-media-stream`.
 - Host-side `setup/setup_*_namespace.sh` and `setup/setup_virtual_devices.sh` — moved inside the container.
 - Hardcoded credentials in `login_teams.py` — read from env.
+- Track-replacement video injection (`video_stream.py`) — replaced by Chromium's native `--use-file-for-fake-video-capture` flag (see `tool video_source`).
 
 ## Common commands
 
@@ -173,7 +174,9 @@ tool net --stop --session my_session
 tool contacts --list
 tool audit --event task_end --detail "..."
 tool stream --speak "Hello"             # TTS into the active call (if any)
-tool video_stream --inject-video data/fake-video.mp4  # using video as camera in teams
+tool video_source --status                # Check fake video source
+tool video_source --set data/my_video.mp4 # Set custom video as camera (requires Chromium restart)
+tool video_source --reset                 # Reset to default test pattern
 
 # Conversational call: listen to remote party and reply
 # The listener (capture-system mode) auto-starts inside the container

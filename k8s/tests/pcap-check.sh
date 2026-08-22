@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+#
 # k8s/tests/pcap-check.sh — verify network capture is producing pcap
 # files in each pair.
 #
@@ -14,120 +15,203 @@
 #
 # Exit code: 0 if all pairs have a non-empty pcap, 1 otherwise.
 
-set -uo pipefail
+set -euo pipefail
 
+# --- Constants ---
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# --- Globals ---
 NS="${TEAMS_NS:-teams-agent}"
 VERBOSE=0
-[[ "${2:-}" == "--verbose" ]] && VERBOSE=1
+N=0
+OK_COUNT=0
+FAIL_COUNT=0
+WARN_COUNT=0
 
-# ---------- discover N ----------
+#######################################
+# Discover number of replicas.
+# Arguments:
+#   Optional explicit replica count
+# Outputs:
+#   Replica count
+#######################################
 discover_replicas() {
     if [[ -n "${1:-}" ]] && [[ "$1" =~ ^[0-9]+$ ]]; then
-        echo "$1"; return
+        echo "$1"
+        return 0
     fi
     if [[ -n "${N:-}" ]] && [[ "$N" =~ ^[0-9]+$ ]]; then
-        echo "$N"; return
+        echo "$N"
+        return 0
     fi
     local r
-    r=$(kubectl -n "$NS" get statefulset teams-agent -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
-    if [[ -n "$r" ]] && [[ "$r" =~ ^[0-9]+$ ]]; then
-        echo "$r"; return
+    r=$(kubectl -n "${NS}" get statefulset teams-agent -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+    if [[ -n "${r}" ]] && [[ "${r}" =~ ^[0-9]+$ ]]; then
+        echo "${r}"
+        return 0
     fi
-    kubectl -n "$NS" get pods -l app=teams-agent -o jsonpath='{.items}' 2>/dev/null \
+    kubectl -n "${NS}" get pods -l app=teams-agent -o jsonpath='{.items}' 2>/dev/null \
         | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' 2>/dev/null \
         || echo "0"
 }
 
-N=$(discover_replicas "$@")
-if [[ ! "$N" =~ ^[0-9]+$ ]] || [[ "$N" -eq 0 ]]; then
-    echo "FATAL: could not determine replica count." >&2
-    exit 2
-fi
+#######################################
+# Check if /captures directory is writable.
+# Arguments:
+#   Pod name
+# Returns:
+#   0 if writable, 1 otherwise
+#######################################
+check_captures_writable() {
+    local pod="$1"
+    local writable
 
-ok=0
-fail=0
-warn=0
-
-echo "pcap check: namespace=$NS  replicas=$N"
-echo
-
-for ((i=0; i<N; i++)); do
-    POD="teams-agent-$i"
-
-    # 1. /captures/ is mounted and writable
-    writable=$(kubectl -n "$NS" exec "$POD" -c agent -- \
+    writable=$(kubectl -n "${NS}" exec "${pod}" -c agent -- \
         /bin/sh -c 'touch /captures/.write_test 2>&1 && rm -f /captures/.write_test && echo writable || echo readonly' 2>&1 | tail -1)
-    if [[ "$writable" == "writable" ]]; then
-        echo "  $POD  /captures  writable"
-    else
-        echo "  $POD  /captures  NOT writable ($writable)"
-        fail=$((fail+1))
-        continue
+
+    if [[ "${writable}" == "writable" ]]; then
+        echo "  ${pod}  /captures  writable"
+        return 0
     fi
 
-    # 2. List existing pcap files
-    mapfile -t pcaps < <(kubectl -n "$NS" exec "$POD" -c agent -- \
-        /bin/sh -c 'ls -1 /captures/*.pcap 2>/dev/null' 2>/dev/null | sed 's/\r$//' | sort)
-    pcap_count=${#pcaps[@]}
+    echo "  ${pod}  /captures  NOT writable (${writable})"
+    return 1
+}
 
-    if [[ "$pcap_count" -eq 0 ]]; then
-        # No capture running. This is OK — the entrypoint's tshark
-        # may not be capturing if the veth dead-code path is active
-        # (see docs/k8s-scaling-plan.md §2.5.6). Start a real capture
-        # with: tool net --start --interface eth0
-        echo "  $POD  pcaps      none (no capture running; start one with: tool net --start --interface eth0)"
-        warn=$((warn+1))
-        continue
+#######################################
+# List pcap files in /captures.
+# Arguments:
+#   Pod name
+# Outputs:
+#   Sorted pcap file paths (newline-separated)
+#######################################
+list_pcap_files() {
+    local pod="$1"
+    kubectl -n "${NS}" exec "${pod}" -c agent -- \
+        /bin/sh -c 'ls -1 /captures/*.pcap 2>/dev/null' 2>/dev/null | sed 's/\r$//' | sort
+}
+
+#######################################
+# Check pcap files for a pod.
+# Arguments:
+#   Pod name
+#   Pair index
+#######################################
+check_pcaps() {
+    local pod="$1"
+    local idx="$2"
+    local pcaps=()
+
+    mapfile -t pcaps < <(list_pcap_files "${pod}")
+    local pcap_count=${#pcaps[@]}
+
+    if [[ ${pcap_count} -eq 0 ]]; then
+        echo "  ${pod}  pcaps      none (no capture running; start one with: tool net --start --interface eth0)"
+        WARN_COUNT=$((WARN_COUNT + 1))
+        return 0
     fi
 
-    # 3. Read sizes of all pcap files
-    sizes_output=$(kubectl -n "$NS" exec "$POD" -c agent -- \
+    # Get sizes of all pcap files
+    local sizes_output
+    sizes_output=$(kubectl -n "${NS}" exec "${pod}" -c agent -- \
         /bin/sh -c 'ls -l /captures/*.pcap 2>/dev/null' 2>/dev/null \
         | sed 's/\r$//' | awk '{print $5, $9}')
-    total=0
-    non_empty=0
+
+    local total=0
+    local non_empty=0
+    local size path
+
     while read -r size path; do
-        [[ -z "$size" ]] && continue
-        if [[ "$size" =~ ^[0-9]+$ ]]; then
+        [[ -z "${size}" ]] && continue
+        if [[ "${size}" =~ ^[0-9]+$ ]]; then
             total=$((total + size))
-            [[ "$size" -gt 0 ]] && non_empty=$((non_empty + 1))
-            if [[ "$VERBOSE" -eq 1 ]]; then
-                echo "  $POD  pcap       $(basename "$path")  ${size}B"
+            [[ "${size}" -gt 0 ]] && non_empty=$((non_empty + 1))
+            if [[ ${VERBOSE} -eq 1 ]]; then
+                echo "  ${pod}  pcap       $(basename "${path}")  ${size}B"
             fi
         fi
-    done <<< "$sizes_output"
+    done <<< "${sizes_output}"
 
-    latest="${pcaps[-1]}"
-    latest_size=$(kubectl -n "$NS" exec "$POD" -c agent -- \
-        stat -c%s "$latest" 2>/dev/null | tr -d '\r\n' || echo 0)
+    local latest="${pcaps[-1]}"
+    local latest_size
+    latest_size=$(kubectl -n "${NS}" exec "${pod}" -c agent -- \
+        stat -c%s "${latest}" 2>/dev/null | tr -d '\r\n' || echo 0)
 
-    if [[ "$non_empty" -eq 0 ]]; then
-        # pcaps exist but all empty (likely the veth dead-code
-        # restart loop). Treat as a warning.
-        echo "  $POD  pcaps      ${pcap_count} file(s), all empty (likely veth dead-code; use --interface eth0)"
-        warn=$((warn+1))
+    if [[ ${non_empty} -eq 0 ]]; then
+        echo "  ${pod}  pcaps      ${pcap_count} file(s), all empty (likely veth dead-code; use --interface eth0)"
+        WARN_COUNT=$((WARN_COUNT + 1))
     else
-        echo "  $POD  pcaps      ${pcap_count} file(s), ${non_empty} non-empty (total ${total}B, latest=${latest_size}B)"
-        ok=$((ok+1))
+        echo "  ${pod}  pcaps      ${pcap_count} file(s), ${non_empty} non-empty (total ${total}B, latest=${latest_size}B)"
+        OK_COUNT=$((OK_COUNT + 1))
     fi
-done
+}
 
-echo
-echo "Total: $ok pair(s) have non-empty pcaps, $warn warning(s), $fail hard failure(s)."
+#######################################
+# Check a single pair.
+# Arguments:
+#   Pair index
+#######################################
+check_pair() {
+    local idx="$1"
+    local pod="teams-agent-${idx}"
 
-if [[ "$fail" -gt 0 ]]; then
+    if ! check_captures_writable "${pod}"; then
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+        return 1
+    fi
+
+    check_pcaps "${pod}" "${idx}"
+}
+
+#######################################
+# Print summary and exit.
+#######################################
+print_summary_and_exit() {
     echo
-    echo "FAILED: $fail hard failure(s)."
-    exit 1
-fi
+    echo "Total: ${OK_COUNT} pair(s) have non-empty pcaps, ${WARN_COUNT} warning(s), ${FAIL_COUNT} hard failure(s)."
 
-if [[ "$warn" -gt 0 ]]; then
-    echo
-    echo "OK (with warnings). pcap-check is informational — a no-pcap"
-    echo "result is normal when no tshark capture is actively running."
-    echo "Start a real capture with:"
-    echo "  TEAMS_DOCKER_MODE=k8s TEAMS_K8S_POD=teams-agent-0 TEAMS_K8S_NAMESPACE=teams-agent \\"
-    echo "    python3 tools/network_capture.py --start --interface eth0"
+    if [[ ${FAIL_COUNT} -gt 0 ]]; then
+        echo
+        echo "FAILED: ${FAIL_COUNT} hard failure(s)."
+        exit 1
+    fi
+
+    if [[ ${WARN_COUNT} -gt 0 ]]; then
+        echo
+        echo "OK (with warnings). pcap-check is informational — a no-pcap"
+        echo "result is normal when no tshark capture is actively running."
+        echo "Start a real capture with:"
+        echo "  TEAMS_DOCKER_MODE=k8s TEAMS_K8S_POD=teams-agent-0 TEAMS_K8S_NAMESPACE=teams-agent \\"
+        echo "    python3 tools/network_capture.py --start --interface eth0"
+        exit 0
+    fi
     exit 0
-fi
-exit 0
+}
+
+#######################################
+# Main entry point.
+#######################################
+main() {
+    # Parse verbose flag
+    if [[ "${2:-}" == "--verbose" ]]; then
+        VERBOSE=1
+    fi
+
+    N=$(discover_replicas "$@")
+    if [[ ! "${N}" =~ ^[0-9]+$ ]] || [[ "${N}" -eq 0 ]]; then
+        echo "FATAL: could not determine replica count." >&2
+        exit 2
+    fi
+
+    echo "pcap check: namespace=${NS}  replicas=${N}"
+    echo
+
+    local i
+    for ((i = 0; i < N; i++)); do
+        check_pair "${i}"
+    done
+
+    print_summary_and_exit
+}
+
+main "$@"

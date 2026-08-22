@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+#
 # k8s/bin/rebuild-images.sh
 #
 # Rebuild the two Teams-agent Docker images after source changes
@@ -23,66 +24,96 @@
 # No sudo is required.
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 
+# --- Constants ---
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# --- Globals ---
 TAG=""
 AGENT_ONLY=0
 MGMT_ONLY=0
-for arg in "$@"; do
-    case "$arg" in
-        --agent-only) AGENT_ONLY=1 ;;
-        --mgmt-only)  MGMT_ONLY=1 ;;
-        -h|--help)
-            sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-            exit 0
-            ;;
-        *)
-            TAG="$arg"
-            ;;
-    esac
-done
-TAG="${TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo latest)}"
 
-command -v docker >/dev/null \
-    || { echo "FATAL: docker not installed" >&2; exit 1; }
-
-if [[ ! -f Dockerfile ]]; then
-    echo "FATAL: Dockerfile not found in $(pwd)" >&2
-    exit 1
-fi
-
-build_agent() {
-    echo "==> Building teams-agent:${TAG}"
-    docker build -f Dockerfile -t "teams-agent:${TAG}" .
-    docker tag "teams-agent:${TAG}" "teams-agent:latest"
+#######################################
+# Parse command line arguments.
+# Arguments:
+#   Command line args
+# Sets:
+#   TAG, AGENT_ONLY, MGMT_ONLY
+#######################################
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --agent-only)
+                AGENT_ONLY=1
+                shift
+                ;;
+            --mgmt-only)
+                MGMT_ONLY=1
+                shift
+                ;;
+            -h|--help)
+                sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+                exit 0
+                ;;
+            *)
+                TAG="$1"
+                shift
+                ;;
+        esac
+    done
+    TAG="${TAG:-$(git rev-parse --short HEAD 2>/dev/null || echo latest)}"
 }
 
+#######################################
+# Build the teams-agent image.
+# Arguments:
+#   Image tag
+# Returns:
+#   0 on success, non-zero on error
+#######################################
+build_agent() {
+    local tag="$1"
+
+    echo "==> Building teams-agent:${tag}"
+    docker build -f Dockerfile -t "teams-agent:${tag}" .
+    docker tag "teams-agent:${tag}" "teams-agent:latest"
+}
+
+#######################################
+# Build the teams-management image.
+# Arguments:
+#   Image tag
+# Returns:
+#   0 on success, non-zero on error
+#######################################
 build_mgmt() {
+    local tag="$1"
+
     if [[ ! -f Dockerfile.management ]]; then
         echo "SKIP: Dockerfile.management not found; skipping teams-management" >&2
         return 0
     fi
-    echo "==> Building teams-management:${TAG}"
-    docker build -f Dockerfile.management -t "teams-management:${TAG}" .
-    docker tag "teams-management:${TAG}" "teams-management:latest"
+
+    echo "==> Building teams-management:${tag}"
+    docker build -f Dockerfile.management -t "teams-management:${tag}" .
+    docker tag "teams-management:${tag}" "teams-management:latest"
 }
 
-if [[ $AGENT_ONLY -eq 1 ]]; then
-    build_agent
-elif [[ $MGMT_ONLY -eq 1 ]]; then
-    build_mgmt
-else
-    build_agent
-    build_mgmt
-fi
-
-cat <<EOF
+#######################################
+# Print completion message.
+# Arguments:
+#   Image tag
+#######################################
+print_completion() {
+    local tag="$1"
+    cat <<EOF
 
 ==> Done.
 
 Images refreshed:
-  teams-agent:latest        (= teams-agent:${TAG})
-  teams-management:latest   (= teams-management:${TAG})
+  teams-agent:latest        (= teams-agent:${tag})
+  teams-management:latest   (= teams-management:${tag})
 
 If you use Strategy B (in-cluster registry), re-push next:
   k8s/bin/setup.sh load     # build + push + kind-load
@@ -92,3 +123,33 @@ Or just re-push:
 If you use docker-compose, the new :latest tag is already picked up:
   docker compose up -d --force-recreate
 EOF
+}
+
+#######################################
+# Main entry point.
+#######################################
+main() {
+    parse_args "$@"
+    cd "${REPO_ROOT}"
+
+    command -v docker >/dev/null \
+        || { echo "FATAL: docker not installed" >&2; return 1; }
+
+    if [[ ! -f Dockerfile ]]; then
+        echo "FATAL: Dockerfile not found in $(pwd)" >&2
+        return 1
+    fi
+
+    if [[ $AGENT_ONLY -eq 1 ]]; then
+        build_agent "${TAG}"
+    elif [[ $MGMT_ONLY -eq 1 ]]; then
+        build_mgmt "${TAG}"
+    else
+        build_agent "${TAG}"
+        build_mgmt "${TAG}"
+    fi
+
+    print_completion "${TAG}"
+}
+
+main "$@"

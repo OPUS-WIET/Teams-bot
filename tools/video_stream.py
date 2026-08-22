@@ -4,6 +4,8 @@ Tool for injecting a video file as a camera feed into an active Teams meeting.
 It uses Web Audio/Video API (captureStream) and track replacement (replaceTrack)
 inside live RTCPeerConnection objects.
 
+Use case: ON-DEMAND video injection during an active call.
+
 How it works:
   - Playwright connects to the active Chromium session.
   - A JS injector patches RTCPeerConnection to track active connections.
@@ -11,6 +13,10 @@ How it works:
   - The JS script creates a hidden <video> tag, plays the intercepted local file,
     captures its stream, and replaces the camera track for all peers.
   - When the video ends, the original camera track is restored.
+
+Note: This works alongside Chromium's native --use-file-for-fake-video-capture.
+The native flag provides a default camera feed; this tool temporarily replaces
+it during active calls for on-demand video.
 """
 
 import argparse
@@ -97,7 +103,7 @@ def inject_video_via_js(host_video: Path, mime_type: str = "video/webm") -> dict
 
 def main() -> None:
     p = argparse.ArgumentParser(
-        description="Inject a video file as a camera feed into an active Teams meeting.",
+        description="Inject a video file as a camera feed into an active Teams meeting (on-demand).",
     )
     p.add_argument("--inject-video", metavar="FILE", required=True,
                    help="Path to the video file (e.g., .webm or .mp4) to inject")

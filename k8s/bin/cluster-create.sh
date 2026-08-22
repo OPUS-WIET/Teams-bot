@@ -1,4 +1,5 @@
-#!/usr/bin/env bash
+#!/bin/bash
+#
 # k8s/bin/cluster-create.sh
 #
 # Create a local single-node Kubernetes cluster for development and
@@ -22,64 +23,129 @@
 # No sudo is required. The cluster runs entirely as a Docker container.
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."   # repo root
 
+# --- Constants ---
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+# Port ranges for per-pair NodePort services (Phase P3)
+readonly CDP_PORT_START=30200
+readonly CDP_PORT_END=30299
+readonly VNC_PORT_START=30500
+readonly VNC_PORT_END=30599
+readonly NOVNC_PORT_START=30800
+readonly NOVNC_PORT_END=30899
+
+# --- Globals ---
 CLUSTER_NAME="${1:-${CLUSTER_NAME:-teams-test}}"
 CLUSTER_TOOL="${CLUSTER_TOOL:-kind}"
 
-case "$CLUSTER_TOOL" in
-    kind)
-        if ! command -v kind >/dev/null 2>&1; then
-            echo "FATAL: 'kind' not on PATH. Install with:" >&2
-            echo "  webi kind                  # user-local, no sudo" >&2
-            echo "  curl ... /usr/local/bin/   # system-wide, needs sudo" >&2
-            exit 1
-        fi
-        if kind get clusters 2>/dev/null | grep -qx "${CLUSTER_NAME}"; then
-            echo "Cluster '${CLUSTER_NAME}' already exists. Use 'cluster-delete.sh' first if you want to recreate."
-            exit 0
-        fi
-
-        echo "==> Creating kind cluster '${CLUSTER_NAME}' (single-node)"
-        # Port mappings cover the full per-pair NodePort range from
-        # Phase P3. The chart uses:
-        #   CDP   : 30200 + idx  (30200..30299 for 100 pairs)
-        #   VNC   : 30500 + idx  (30500..30599)
-        #   noVNC : 30800 + idx  (30800..30899)
-        # We map every port in the range so the chart's max replicas
-        # (100) Just Works without recreating the cluster.
-        kinds_yaml="kind: Cluster
+#######################################
+# Generate kind cluster config with port mappings.
+# Outputs:
+#   YAML config to stdout
+#######################################
+generate_kind_config() {
+    cat <<EOF
+kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
-    extraPortMappings:"
-        for p in $(seq 30200 30299) $(seq 30500 30599) $(seq 30800 30899); do
-            kinds_yaml+="
+    extraPortMappings:
+EOF
+    local p
+    for p in $(seq "${CDP_PORT_START}" "${CDP_PORT_END}") \
+               $(seq "${VNC_PORT_START}" "${VNC_PORT_END}") \
+               $(seq "${NOVNC_PORT_START}" "${NOVNC_PORT_END}"); do
+        cat <<EOP
       - containerPort: ${p}
         hostPort: ${p}
-        protocol: TCP"
-        done
-        echo "${kinds_yaml}" | kind create cluster --name "${CLUSTER_NAME}" --config=-
-        ;;
-    minikube)
-        if ! command -v minikube >/dev/null 2>&1; then
-            echo "FATAL: 'minikube' not on PATH." >&2
-            exit 1
-        fi
-        echo "==> Creating minikube profile '${CLUSTER_NAME}'"
-        minikube start --profile "${CLUSTER_NAME}" --ports=30200-30299,30500-30599,30800-30899
-        ;;
-    *)
-        echo "FATAL: CLUSTER_TOOL='${CLUSTER_TOOL}' not supported in this script (try 'kind' or 'minikube')." >&2
-        exit 1
-        ;;
-esac
+        protocol: TCP
+EOP
+    done
+}
 
-echo
-echo "==> Cluster '${CLUSTER_NAME}' created."
-kubectl config current-context
-kubectl get nodes --no-headers
-echo
-echo "Next steps:"
-echo "  k8s/bin/setup.sh verify"
-echo "  k8s/bin/setup.sh registry"
+#######################################
+# Create a kind cluster.
+# Arguments:
+#   Cluster name
+# Returns:
+#   0 on success, non-zero on error
+#######################################
+create_kind_cluster() {
+    local name="$1"
+
+    if ! command -v kind >/dev/null 2>&1; then
+        echo "FATAL: 'kind' not on PATH. Install with:" >&2
+        echo "  webi kind                  # user-local, no sudo" >&2
+        echo "  curl ... /usr/local/bin/   # system-wide, needs sudo" >&2
+        return 1
+    fi
+
+    if kind get clusters 2>/dev/null | grep -qx "${name}"; then
+        echo "Cluster '${name}' already exists. Use 'cluster-delete.sh' first to recreate."
+        return 0
+    fi
+
+    echo "==> Creating kind cluster '${name}' (single-node)"
+    generate_kind_config | kind create cluster --name "${name}" --config=-
+}
+
+#######################################
+# Create a minikube profile.
+# Arguments:
+#   Profile name
+# Returns:
+#   0 on success, non-zero on error
+#######################################
+create_minikube_cluster() {
+    local name="$1"
+
+    if ! command -v minikube >/dev/null 2>&1; then
+        echo "FATAL: 'minikube' not on PATH." >&2
+        return 1
+    fi
+
+    echo "==> Creating minikube profile '${name}'"
+    minikube start --profile "${name}" \
+        --ports="${CDP_PORT_START}-${CDP_PORT_END},${VNC_PORT_START}-${VNC_PORT_END},${NOVNC_PORT_START}-${NOVNC_PORT_END}"
+}
+
+#######################################
+# Print post-creation next steps.
+#######################################
+print_next_steps() {
+    local name="$1"
+    echo
+    echo "==> Cluster '${name}' created."
+    kubectl config current-context
+    kubectl get nodes --no-headers
+    echo
+    echo "Next steps:"
+    echo "  k8s/bin/setup.sh verify"
+    echo "  k8s/bin/setup.sh registry"
+}
+
+#######################################
+# Main entry point.
+#######################################
+main() {
+    cd "${REPO_ROOT}"
+
+    case "${CLUSTER_TOOL}" in
+        kind)
+            create_kind_cluster "${CLUSTER_NAME}"
+            ;;
+        minikube)
+            create_minikube_cluster "${CLUSTER_NAME}"
+            ;;
+        *)
+            echo "FATAL: CLUSTER_TOOL='${CLUSTER_TOOL}' not supported (try 'kind' or 'minikube')." >&2
+            return 1
+            ;;
+    esac
+
+    print_next_steps "${CLUSTER_NAME}"
+}
+
+main "$@"

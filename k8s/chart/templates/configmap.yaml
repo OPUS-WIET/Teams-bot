@@ -28,6 +28,15 @@ data:
   LISTENER_VAD_MODE:        {{ .Values.listener.vadMode | quote }}
   LISTENER_SINK_MONITOR:    {{ .Values.listener.sinkMonitor | quote }}
 
+  # Fake media (Chromium --use-file-for-fake-{audio,video}-capture).
+  USE_FAKE_MEDIA:           {{ if .Values.fakeMedia.enabled }}"1"{{ else }}"0"{{ end }}
+
+  # v4l2loopback virtual camera.
+  USE_V4L2_CAMERA:          {{ if .Values.v4l2Camera.enabled }}"1"{{ else }}"0"{{ end }}
+  V4L2_DEVICE_NR:           {{ .Values.v4l2Camera.deviceNr | quote }}
+  V4L2_CARD_LABEL:          {{ .Values.v4l2Camera.cardLabel | quote }}
+  V4L2_FEED_VIDEO:          {{ .Values.v4l2Camera.feedVideo | quote }}
+
   # Browser viewport — fixed at 1920x1080 to match the team's CDP tools.
   BROWSER_VIEWPORT_WIDTH:   "1920"
   BROWSER_VIEWPORT_HEIGHT:  "1080"

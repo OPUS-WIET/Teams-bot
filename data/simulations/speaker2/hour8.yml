@@ -1,0 +1,163 @@
+# speaker2/hour8.yml — speaker2 hour 8 (40 cues, ends at TFS=59)
+# Extracted from script4.yml. Times are local (0-59 min).
+
+cues:
+- tfs: 1
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 2
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 4
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 5
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 7
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 8
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 10
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 11
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 13
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 14
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 16
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 17
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 19
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 20
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 22
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 23
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 25
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 26
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 28
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 29
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 31
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 32
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 34
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 35
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 37
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 38
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 40
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 41
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 43
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 44
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 46
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 47
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 49
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 50
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 52
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 53
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 55
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 56
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 58
+    type: TEXT
+    source: Lorem.md
+
+- tfs: 59
+    type: TEXT
+    source: Lorem.md

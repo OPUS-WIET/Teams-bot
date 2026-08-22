@@ -19,6 +19,7 @@ venv-*/
 k8s/.env.creds
 *.pem
 *.key
+*.mp4
 
 # --- Runtime data (generated, not source) ---
 # Browser profile — contains login cookies, history, IndexedDB. SENSITIVE.
@@ -37,12 +38,7 @@ data/transcripts/
 
 # --- Captures and logs ---
 # Screenshots may contain user-visible private data
-captures/*.png
-captures/*.jpg
-# Pcap files may contain session tokens, IP addresses, etc.
-captures/*.pcap
-captures/*.pcapng
-captures/*.pid
+captures/*
 # Audit log may contain details of user actions
 logs/*.jsonl
 logs/*.log
